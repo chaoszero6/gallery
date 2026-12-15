@@ -101,6 +101,7 @@ fun SearchScreen(nav: NavController) {
     var submitted by remember { mutableStateOf<String?>(null) }
     var results by remember { mutableStateOf<SearchResults?>(null) }
     var busy by remember { mutableStateOf(false) }
+    var failed by remember { mutableStateOf(false) }
     val recent by c.search.recent.collectAsState(emptyList())
     val suggestions by produceState(emptyList<String>()) { value = c.search.suggestions() }
     val indexed by c.db.search().observeCount(ClipModel.VERSION).collectAsState(0)
@@ -122,11 +123,23 @@ fun SearchScreen(nav: NavController) {
         SearchIndexWorker.schedule(c.context, c.settings.uiNow().searchIndexWhileCharging)
     }
     LaunchedEffect(submitted) {
-        val q = submitted ?: return@LaunchedEffect
+        val q = submitted
+        failed = false
+        if (q == null) { busy = false; return@LaunchedEffect }
         busy = true
-        results = runCatching { c.search.search(q) }.getOrNull()
+        // A failed search used to leave this screen blank, which looked like "no results".
+        val r = try {
+            c.search.search(q)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e // replaced by a newer search, which sets the state itself
+        } catch (e: Throwable) {
+            android.util.Log.e("SearchScreen", "search failed", e)
+            null
+        }
+        results = r
+        failed = r == null
         busy = false
-        results?.let { r -> c.search.remember(q, r.items.firstOrNull()?.key) }
+        r?.let { c.search.remember(q, it.items.firstOrNull()?.key) }
     }
     fun submit(q: String) { query = q; submitted = q.trim().takeIf { it.isNotEmpty() }; kb?.hide() }
 
@@ -138,6 +151,8 @@ fun SearchScreen(nav: NavController) {
         val r = results
         if (submitted != null && r != null) {
             ResultsView(nav, r, top)
+        } else if (submitted != null && failed) {
+            EmptyState("Search didn't work", "Something went wrong while searching. Please try again.", Modifier.align(Alignment.Center))
         } else {
             LazyColumn(contentPadding = PaddingValues(top = top + 76.dp, bottom = 140.dp)) {
                 if (suggestions.isNotEmpty()) item {

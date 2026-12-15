@@ -57,6 +57,12 @@ class SearchIndexer(
     private val _status = MutableStateFlow(Status())
     val status: StateFlow<Status> = _status.asStateFlow()
 
+    /**
+     * Goes up whenever index rows are deleted. [SearchEngine] only reads the rows added since its
+     * last search; a change here tells it to read the index again from the start.
+     */
+    val removals = AtomicInteger()
+
     /** Items in [all] that have no index entry yet, newest first. */
     suspend fun pending(all: List<MediaItem>): List<MediaItem> {
         val have = db.search().indexedKeys(ClipModel.VERSION).toHashSet()
@@ -129,6 +135,7 @@ class SearchIndexer(
         val prefs = context.getSharedPreferences("search_index", Context.MODE_PRIVATE)
         if (prefs.getBoolean("retried_empty_v1", false)) return
         val n = db.search().deleteEmpty()
+        if (n > 0) removals.incrementAndGet()
         prefs.edit().putBoolean("retried_empty_v1", true).apply()
         if (n > 0) Log.i(TAG, "cleared $n empty index entries to retry them")
     }

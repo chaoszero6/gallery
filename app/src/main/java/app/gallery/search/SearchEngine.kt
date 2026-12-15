@@ -35,26 +35,48 @@ class SearchEngine(
     private val api: MemoriesApi,
     val indexer: SearchIndexer,
 ) {
-    private class Index(val keys: Array<String>, val vecs: Array<FloatArray?>, val labels: Array<String>, val text: Array<String>)
+    /** The index as search needs it: one entry per indexed item, in the order the rows were read. */
+    private class Index(val removals: Int) {
+        val keys = ArrayList<String>()
+        val labels = ArrayList<String>()
+        val vecs = EmbeddingTable(ClipModel.DIM)
+        var lastRowId = 0L
+        /** Most items share a few label sets; keep one copy of each. */
+        val labelPool = HashMap<String, String>()
+    }
 
     private var index: Index? = null
-    private var indexSize = -1
+    /** Guards [index]: it is added to in place, so it is read and updated under this lock. */
     private val mutex = Mutex()
 
     val recent = db.search().observeRecent()
 
-    private suspend fun loadIndex(): Index = mutex.withLock {
-        val count = db.search().indexedKeys(ClipModel.VERSION).size
-        index?.takeIf { count == indexSize }?.let { return it }
-        val all = db.search().all(ClipModel.VERSION)
-        val idx = Index(
-            all.map { it.key }.toTypedArray(),
-            all.map { e -> e.embedding?.let { ClipModel.fromBytes(it) } }.toTypedArray(),
-            all.map { it.labels }.toTypedArray(),
-            all.map { it.ocrText.lowercase() }.toTypedArray(),
-        )
-        index = idx; indexSize = count
-        idx
+    /**
+     * Returns the index, first reading the rows added since the last search. Rows are read a few
+     * hundred at a time and reduced to what search uses; reading them all at once (and again on
+     * every search while indexing was running) used more memory than the app has on a large
+     * library. Call with [mutex] held.
+     */
+    private suspend fun currentIndex(): Index {
+        val removals = indexer.removals.get()
+        var idx = index
+        if (idx == null || idx.removals != removals) {
+            // Replaces the old one straight away, so the two are never in memory together. If this
+            // search is cancelled part-way, the next one carries on from the rows already read.
+            idx = Index(removals)
+            index = idx
+        }
+        while (true) {
+            val rows = db.search().page(ClipModel.VERSION, idx.lastRowId, PAGE)
+            for (r in rows) {
+                idx.keys += r.key
+                idx.labels += idx.labelPool.getOrPut(r.labels) { r.labels }
+                idx.vecs.add(r.embedding)
+                idx.lastRowId = r.rowId
+            }
+            if (rows.size < PAGE) break
+        }
+        return idx
     }
 
     suspend fun suggestions(max: Int = 8): List<String> = withContext(Dispatchers.Default) {
@@ -91,30 +113,41 @@ class SearchEngine(
         // 1) Smart search: CLIP text-image similarity. Keep only clear matches: close to the best
         // score and well above the typical score for this query.
         var smart = false
-        val idx = loadIndex()
-        if (rest.isNotBlank() && indexer.clip.available && idx.keys.isNotEmpty()) {
-            runCatching {
-                val tv = indexer.clip.embedText(rest)
-                val sims = FloatArray(idx.keys.size) { i -> idx.vecs[i]?.let { dot(it, tv) } ?: Float.NaN }
-                val valid = sims.filter { !it.isNaN() }
-                if (valid.isNotEmpty()) {
-                    val top = valid.max()
-                    val mean = valid.average().toFloat()
-                    val std = kotlin.math.sqrt(valid.sumOf { ((it - mean) * (it - mean)).toDouble() } / valid.size).toFloat()
-                    val floor = maxOf(MIN_SIM, top - 0.04f, mean + 1.5f * std)
+        val textVec = if (rest.isNotBlank() && indexer.clip.available) {
+            try { indexer.clip.embedText(rest) } catch (e: Exception) { Log.w(TAG, "clip search failed", e); null }
+        } else null
+        val words = rest.split(Regex("\\s+")).filter { it.length >= 2 }
+        mutex.withLock {
+            val idx = currentIndex()
+            if (textVec != null && idx.keys.isNotEmpty()) {
+                val sims = idx.vecs.similarities(textVec)
+                var n = 0
+                var top = Float.NEGATIVE_INFINITY
+                var sum = 0.0
+                var sumSq = 0.0
+                for (v in sims) if (!v.isNaN()) { n++; if (v > top) top = v; sum += v; sumSq += v.toDouble() * v }
+                if (n > 0) {
+                    val mean = sum / n
+                    val std = kotlin.math.sqrt((sumSq / n - mean * mean).coerceAtLeast(0.0))
+                    val floor = maxOf(MIN_SIM, top - 0.04f, (mean + 1.5 * std).toFloat())
                     for (i in sims.indices) if (sims[i] >= floor && inRange(idx.keys[i])) scores[idx.keys[i]] = sims[i]
                 }
                 smart = true
-            }.onFailure { Log.w(TAG, "clip search failed", it) }
+            }
+
+            // 2a) Labels found in photos.
+            if (rest.isNotBlank()) for (i in idx.keys.indices) {
+                val labels = idx.labels[i]
+                if (labels.isEmpty() || !inRange(idx.keys[i])) continue
+                if (labels.split('|').any { l -> l == rest || words.any { w -> l == w || l == w.removeSuffix("s") } }) bump(idx.keys[i], 0.15f)
+            }
         }
 
-        // 2) Labels and text found in photos.
-        val words = rest.split(Regex("\\s+")).filter { it.length >= 2 }
-        for (i in idx.keys.indices) {
-            if (!inRange(idx.keys[i]) || rest.isBlank()) continue
-            val labelHit = idx.labels[i].isNotEmpty() && idx.labels[i].split('|').any { l -> l == rest || words.any { w -> l == w || l == w.removeSuffix("s") } }
-            if (labelHit) bump(idx.keys[i], 0.15f)
-            if (rest.length >= 3 && idx.text[i].contains(rest)) bump(idx.keys[i], 0.25f)
+        // 2b) Text found in photos. The database does the matching, so the text of every photo
+        // does not have to be kept in memory.
+        if (rest.length >= 3) {
+            val pattern = "%" + rest.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            for (k in db.search().keysWithText(ClipModel.VERSION, pattern)) if (inRange(k)) bump(k, 0.25f)
         }
 
         // 3) File names and folders; a date-only query lists that period, newest first.
@@ -137,16 +170,12 @@ class SearchEngine(
         SearchResults(q, people, places, tags, albums, items.filter { seen.add(it.key) }, smart)
     }
 
-    private fun dot(a: FloatArray, b: FloatArray): Float {
-        var s = 0f
-        for (i in a.indices) s += a[i] * b[i]
-        return s
-    }
-
     companion object {
         private const val TAG = "SearchEngine"
         private const val MIN_SIM = 0.20f
         private const val MAX_RESULTS = 400
+        /** Index rows read from the database at a time (about 1 MB). */
+        private const val PAGE = 500
     }
 }
 

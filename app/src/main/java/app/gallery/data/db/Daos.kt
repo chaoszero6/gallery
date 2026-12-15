@@ -8,6 +8,9 @@ import androidx.room.Transaction
 import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
+/** A search-index row without the recognised text, which can be long and is searched in the database. */
+class IndexRow(val rowId: Long, val key: String, val embedding: ByteArray?, val labels: String)
+
 data class BucketRow(val bucketId: Long, val bucketName: String, val count: Int, val coverId: Long, val coverUri: String, val latest: Long)
 
 @Dao
@@ -189,8 +192,19 @@ interface PendingOpDao {
 
 @Dao
 interface SearchDao {
-    @Query("SELECT * FROM search_index WHERE modelVersion = :version")
-    suspend fun all(version: Int): List<SearchEntry>
+    /**
+     * The index in pieces, in the order rows were added ([IndexRow.rowId] of the last row is the
+     * next [afterRowId]). Reading every row in one list ran the app out of memory on large libraries.
+     */
+    @Query(
+        """SELECT rowid AS rowId, `key`, embedding, labels FROM search_index
+           WHERE modelVersion = :version AND rowid > :afterRowId ORDER BY rowid LIMIT :limit""",
+    )
+    suspend fun page(version: Int, afterRowId: Long, limit: Int): List<IndexRow>
+
+    /** Items whose recognised text matches [pattern] (a LIKE pattern, with \ as the escape character). */
+    @Query("SELECT `key` FROM search_index WHERE modelVersion = :version AND ocrText LIKE :pattern ESCAPE '\\'")
+    suspend fun keysWithText(version: Int, pattern: String): List<String>
 
     @Query("SELECT key FROM search_index WHERE modelVersion = :version")
     suspend fun indexedKeys(version: Int): List<String>

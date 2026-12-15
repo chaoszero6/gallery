@@ -35,6 +35,7 @@ class ClipModel(private val context: Context) {
     private var image: OrtSession? = null
     private var text: OrtSession? = null
     private var tokenizer: ClipTokenizer? = null
+    private val textLock = Any()
 
     private val assetNames: Set<String> by lazy {
         runCatching { context.assets.list("clip")?.toSet() ?: emptySet() }.getOrDefault(emptySet())
@@ -168,8 +169,11 @@ class ClipModel(private val context: Context) {
         return Benchmark(npu?.first, cpu.first, cos, npuError).also { Log.i(TAG, "benchmark: $it") }
     }
 
-    @Synchronized
-    fun embedText(query: String): FloatArray {
+    /**
+     * Has its own lock, not the one [embedImage] uses: while the library is being indexed the image
+     * encoder is busy nearly all the time, and a search should not wait behind it.
+     */
+    fun embedText(query: String): FloatArray = synchronized(textLock) {
         val s = text ?: session(TEXT_FILE).also { text = it }
         val tok = tokenizer ?: vocabAsset!!.let { name ->
             context.assets.open("clip/$name").use { ClipTokenizer(it, gzipped = name.endsWith(".gz")) }
@@ -178,7 +182,7 @@ class ClipModel(private val context: Context) {
         OnnxTensor.createTensor(env, LongBuffer.wrap(ids), longArrayOf(1, ids.size.toLong())).use { t ->
             s.run(mapOf(s.inputNames.first() to t)).use { out ->
                 @Suppress("UNCHECKED_CAST")
-                return normalize((out[0].value as Array<FloatArray>)[0])
+                normalize((out[0].value as Array<FloatArray>)[0])
             }
         }
     }
@@ -196,6 +200,8 @@ class ClipModel(private val context: Context) {
         const val TEXT_FILE = "clip_text.onnx"
         const val VOCAB_FILE = "bpe_simple_vocab_16e6.txt.gz"
         const val SIZE = 224
+        /** Length of an embedding. */
+        const val DIM = 512
         /** Bump when the model changes so the index is rebuilt. */
         const val VERSION = 1
         private val MEAN = floatArrayOf(0.48145466f, 0.4578275f, 0.40821073f)
