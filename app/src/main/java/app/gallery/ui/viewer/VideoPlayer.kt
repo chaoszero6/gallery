@@ -1,6 +1,14 @@
 package app.gallery.ui.viewer
 
+import android.content.ContentValues
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
+import androidx.compose.runtime.derivedStateOf
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import android.util.Log
 import android.os.SystemClock
 import androidx.compose.animation.Crossfade
@@ -103,9 +111,9 @@ import app.gallery.ui.theme.Sym
 import kotlinx.coroutines.delay
 import java.util.Locale
 
-/** Playback state the viewer's bottom bar reads to draw the seek bar. */
+/** Playback state the viewer's bottom chrome (controls row and thumbnail strip) reads and drives. */
 @Stable
-class VideoState(val player: Player) {
+class VideoState(val player: ExoPlayer) {
     var isPlaying by mutableStateOf(false)
     var positionMs by mutableLongStateOf(0L)
     var durationMs by mutableLongStateOf(0L)
@@ -117,6 +125,15 @@ class VideoState(val player: Player) {
     var playWhenReady by mutableStateOf(false)
     /** Seek while the finger moves (phone files); streamed videos seek once on release. */
     var liveScrub = false
+
+    /** Where the finger has dragged the video to, while the strip is being scrubbed. */
+    var scrubMs by mutableStateOf<Long?>(null)
+        private set
+    private var resumeAfterScrub = false
+    private var lastScrubSeek = 0L
+
+    /** The position to show: the scrub target while scrubbing, otherwise the playback position. */
+    val shownMs: Long get() = scrubMs ?: positionMs
 
     /** The user asked for playback but no picture is moving yet: show the loader. */
     val loading: Boolean get() = playWhenReady && (buffering || !firstFrame)
@@ -131,6 +148,34 @@ class VideoState(val player: Player) {
 
     fun toggleMute() { muted = !muted; player.volume = if (muted) 0f else 1f }
     fun seekTo(ms: Long) { positionMs = ms; player.seekTo(ms) }
+
+    /** Dragging the strip: playback pauses and the picture follows the finger. */
+    @OptIn(UnstableApi::class)
+    fun beginScrub() {
+        if (scrubMs != null) return
+        resumeAfterScrub = player.playWhenReady && player.playbackState != Player.STATE_ENDED
+        player.pause()
+        if (liveScrub) player.isScrubbingModeEnabled = true
+        scrubMs = positionMs
+    }
+
+    fun scrubTo(ms: Long) {
+        if (scrubMs == null) return
+        val target = ms.coerceIn(0, durationMs.coerceAtLeast(0))
+        scrubMs = target
+        val now = SystemClock.uptimeMillis()
+        if (liveScrub && now - lastScrubSeek > 40) { lastScrubSeek = now; player.seekTo(target) }
+    }
+
+    @OptIn(UnstableApi::class)
+    fun endScrub(resume: Boolean = true) {
+        val target = scrubMs ?: return
+        if (liveScrub) player.isScrubbingModeEnabled = false
+        positionMs = target
+        player.seekTo(target)
+        scrubMs = null
+        if (resume && resumeAfterScrub) player.play()
+    }
 }
 
 /**
@@ -185,12 +230,12 @@ fun VideoPlayer(
         if (state.firstFrame) { withFrameNanos { }; withFrameNanos { }; state.revealed = true }
     }
 
-    // Position ticker for the seek bar.
+    // Position for the time label and the thumbnail strip, read every frame so the strip moves smoothly.
     LaunchedEffect(state.isPlaying) {
         while (true) {
             state.positionMs = player.currentPosition.coerceAtLeast(0)
             if (!state.isPlaying) break
-            delay(200)
+            withFrameNanos { }
         }
     }
 
@@ -235,19 +280,11 @@ fun VideoPlayer(
             LaunchedEffect(state.loading) {
                 if (state.loading) { delay(250); showLoader = true } else showLoader = false
             }
-            AnimatedVisibility(showControls || showLoader, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.align(Alignment.Center)) {
-                Box(
-                    Modifier.size(64.dp).clip(CircleShape).background(Color(0x66000000)).clickable { state.togglePlay() },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    // Both states fill the circle and centre their content, so the icon does not
-                    // jump when the loader hands over to it.
-                    Crossfade(showLoader, Modifier.fillMaxSize(), label = "loader") { l ->
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            if (l) VideoLoader(Modifier.fillMaxSize())
-                            else Icon(if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, if (state.isPlaying) "Pause" else "Play", Modifier.size(40.dp), tint = Color.White)
-                        }
-                    }
+            // Play/pause lives in the controls row above the thumbnail strip, as in Samsung Gallery;
+            // only the loader is drawn over the picture.
+            AnimatedVisibility(showLoader, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.align(Alignment.Center)) {
+                Box(Modifier.size(64.dp).clip(CircleShape).background(Color(0x66000000)), contentAlignment = Alignment.Center) {
+                    VideoLoader(Modifier.fillMaxSize())
                 }
             }
         }
@@ -255,145 +292,73 @@ fun VideoPlayer(
 }
 
 /**
- * Seek row shown in place of the filmstrip while a video is open: elapsed time, a wavy progress
- * line (it ripples while playing and lies flat when paused, like Android's media controls), the
- * duration and mute. Drag anywhere on the line to scrub; it thickens and shows a time bubble.
+ * Controls row above the thumbnail strip while a video is open, as in Samsung Gallery: capture the
+ * current frame, a play/pause pill with the position and length, and mute. Seeking is done by
+ * dragging the video's frames in the strip below.
  */
 @Composable
-fun VideoSeekBar(state: VideoState, modifier: Modifier = Modifier) {
-    var dragging by remember { mutableStateOf(false) }
-    var dragFraction by remember { mutableFloatStateOf(0f) }
-    val dur = state.durationMs.coerceAtLeast(1)
-    val pos = if (dragging) (dragFraction * dur).toLong() else state.positionMs
-    val timeStyle = Modifier.widthIn(min = 38.dp)
-    val haptics = LocalHapticFeedback.current
-    var lastLiveSeek by remember { mutableLongStateOf(0L) }
-    // Floats on its own pill (like the action bar below it), so it stays readable over any video.
-    Row(
-        modifier.fillMaxWidth().padding(horizontal = 28.dp, vertical = 6.dp)
-            .shadow(10.dp, RoundedCornerShape(30.dp), ambientColor = Color(0x22000000), spotColor = Color(0x33000000))
-            .clip(RoundedCornerShape(30.dp)).background(G.colors.pill)
-            .height(52.dp).padding(start = 16.dp, end = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(formatTime(pos), timeStyle, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = G.colors.text, style = Tabular)
-        WavySeekLine(
-            fraction = (pos.toFloat() / dur).coerceIn(0f, 1f),
-            playing = state.isPlaying,
-            dragging = dragging,
-            timeLabel = formatTime(pos),
-            onDragStart = { f ->
-                dragging = true; dragFraction = f
-                haptics.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
-            },
-            onDrag = { f ->
-                dragFraction = f
-                val now = SystemClock.uptimeMillis()
-                if (state.liveScrub && now - lastLiveSeek > 120) { lastLiveSeek = now; state.player.seekTo((f * dur).toLong()) }
-            },
-            onDragEnd = { f -> state.seekTo((f * dur).toLong()); dragging = false; haptics.performHapticFeedback(HapticFeedbackType.GestureEnd) },
-            modifier = Modifier.weight(1f).padding(horizontal = 10.dp),
-        )
-        Text(formatTime(state.durationMs), timeStyle, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = G.colors.textSecondary, style = Tabular)
-        Box(Modifier.size(40.dp).clip(CircleShape).clickable { state.toggleMute() }, contentAlignment = Alignment.Center) {
-            Icon(
-                if (state.muted) Sym.VolumeOff else Sym.VolumeUp,
-                if (state.muted) "Unmute" else "Mute", Modifier.size(22.dp), tint = G.colors.text,
-            )
+fun VideoControls(state: VideoState, modifier: Modifier = Modifier, onCapture: (() -> Unit)? = null) {
+    val scrubbing = state.scrubMs != null
+    // Whole seconds only, so the label is redrawn once a second and not on every frame.
+    val seconds by remember(state) { derivedStateOf { state.shownMs / 1000 } }
+    Row(modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(34.dp)) {
+            if (onCapture != null) RoundControl(Sym.Capture, "Capture", enabled = !scrubbing, onClick = onCapture)
         }
+        Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+            Row(
+                Modifier.clip(CircleShape).background(ControlFill).clickable { state.togglePlay() }
+                    .height(34.dp).padding(start = 10.dp, end = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val playing = state.isPlaying && !scrubbing
+                Icon(if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, if (playing) "Pause" else "Play", Modifier.size(24.dp), tint = Color.White)
+                Text(formatTime(seconds * 1000), Modifier.padding(start = 6.dp), fontSize = 13.sp, color = Color.White, style = Tabular)
+                Text(" / ", fontSize = 13.sp, color = Color.White.copy(alpha = 0.6f), style = Tabular)
+                Text(formatTime(state.durationMs), fontSize = 13.sp, color = Color.White.copy(alpha = 0.6f), style = Tabular)
+            }
+        }
+        RoundControl(if (state.muted) Sym.VolumeOff else Sym.VolumeUp, if (state.muted) "Unmute" else "Mute") { state.toggleMute() }
     }
 }
 
+private val ControlFill = Color(0x99262626)
+
 @Composable
-private fun WavySeekLine(
-    fraction: Float,
-    playing: Boolean,
-    dragging: Boolean,
-    timeLabel: String,
-    onDragStart: (Float) -> Unit,
-    onDrag: (Float) -> Unit,
-    onDragEnd: (Float) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val color = G.colors.text
-    // The wave flattens while paused or scrubbing, and the line thickens under the finger.
-    val amplitude by animateFloatAsState(if (playing && !dragging) 1f else 0f, tween(450), label = "amp")
-    val thickness by animateDpAsState(if (dragging) 7.dp else 4.dp, label = "thick")
-    var phase by remember { mutableFloatStateOf(0f) }
-    LaunchedEffect(playing) {
-        if (!playing) return@LaunchedEffect
-        var last = 0L
-        while (true) withFrameNanos { t ->
-            if (last != 0L) phase = (phase + (t - last) / 1e9f * 2f * PI.toFloat() / 1.6f) % (2f * PI.toFloat())
-            last = t
+private fun RoundControl(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, enabled: Boolean = true, onClick: () -> Unit) {
+    Box(
+        Modifier.size(34.dp).clip(CircleShape).background(ControlFill).clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) { Icon(icon, label, Modifier.size(19.dp), tint = Color.White.copy(alpha = if (enabled) 1f else 0.4f)) }
+}
+
+/**
+ * Saves the frame at [positionMs] of a video on the phone as a JPEG in "DCIM/Video captures"
+ * (the album Samsung Gallery uses). Returns false when the frame could not be read or saved.
+ */
+suspend fun captureVideoFrame(context: android.content.Context, item: MediaItem, positionMs: Long): Boolean = withContext(Dispatchers.IO) {
+    val uri = item.localUri ?: return@withContext false
+    if (Build.VERSION.SDK_INT < 29) return@withContext false
+    runCatching {
+        val frame = MediaMetadataRetriever().use { r ->
+            r.setDataSource(context, uri)
+            r.getFrameAtTime(positionMs * 1000, MediaMetadataRetriever.OPTION_CLOSEST)
+        } ?: return@runCatching false
+        val name = item.name.substringBeforeLast('.') + "_" + formatTime(positionMs).replace(":", "-") + "_" + System.currentTimeMillis() % 100000 + ".jpg"
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, name)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/Video captures")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
         }
-    }
-    var widthPx by remember { mutableIntStateOf(1) }
-    val currentFraction by rememberUpdatedState(fraction)
-    // The gesture handlers below are installed once; read the latest callbacks through these, or
-    // they keep the video length from the first frame (0 for a cloud video still loading) and
-    // every drag seeks back to the start.
-    val start by rememberUpdatedState(onDragStart)
-    val move by rememberUpdatedState(onDrag)
-    val end by rememberUpdatedState(onDragEnd)
-    val density = LocalDensity.current
-    Box(modifier.height(44.dp).onSizeChanged { widthPx = it.width.coerceAtLeast(1) }) {
-        Canvas(
-            Modifier.fillMaxSize()
-                .semantics { progressBarRangeInfo = ProgressBarRangeInfo(fraction, 0f..1f) }
-                .pointerInput(Unit) {
-                    fun at(x: Float) = (x / size.width).coerceIn(0f, 1f)
-                    detectTapGestures { o -> start(at(o.x)); end(at(o.x)) }
-                }
-                .pointerInput(Unit) {
-                    fun at(x: Float) = (x / size.width).coerceIn(0f, 1f)
-                    var f = 0f
-                    detectHorizontalDragGestures(
-                        onDragStart = { o -> f = at(o.x); start(f) },
-                        onHorizontalDrag = { change, _ -> change.consume(); f = at(change.position.x); move(f) },
-                        onDragEnd = { end(f) },
-                        onDragCancel = { end(currentFraction) },
-                    )
-                },
-        ) {
-            val cy = size.height / 2
-            val stroke = thickness.toPx()
-            val x = size.width * fraction
-            val waveLen = 22.dp.toPx()
-            val amp = 3.dp.toPx() * amplitude
-            // Played part: a sine wave that eases to flat just before the playhead.
-            if (x > 0f) {
-                val path = Path()
-                val step = 2.dp.toPx()
-                var px = 0f
-                path.moveTo(0f, cy)
-                while (px <= x) {
-                    val taper = ((x - px) / (waveLen / 2)).coerceIn(0f, 1f)
-                    path.lineTo(px, cy + amp * taper * sin(2f * PI.toFloat() * px / waveLen - phase))
-                    px += step
-                }
-                path.lineTo(x, cy)
-                drawPath(path, color, style = Stroke(stroke, cap = StrokeCap.Round))
-            }
-            // Rest of the video: a quiet straight line.
-            if (x < size.width) drawLine(color.copy(alpha = 0.22f), Offset(x + stroke, cy), Offset(size.width, cy), stroke, StrokeCap.Round)
-            // Playhead: a small upright pill.
-            val ph = (if (dragging) 22.dp else 16.dp).toPx()
-            val pw = 4.dp.toPx()
-            drawRoundRect(color, Offset(x - pw / 2, cy - ph / 2), Size(pw, ph), CornerRadius(pw / 2))
-        }
-        // Time bubble above the finger while scrubbing.
-        AnimatedVisibility(dragging, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.align(Alignment.CenterStart)) {
-            val bubbleW = 56.dp
-            val offsetX = with(density) { (widthPx * fraction).toDp() } - bubbleW / 2
-            Box(
-                Modifier.offset(x = offsetX, y = (-34).dp).width(bubbleW).clip(CircleShape).background(G.colors.text),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(timeLabel, Modifier.padding(vertical = 4.dp), fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = G.colors.background, style = Tabular)
-            }
-        }
-    }
+        val resolver = context.contentResolver
+        val out = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return@runCatching false
+        val written = resolver.openOutputStream(out)?.use { frame.compress(Bitmap.CompressFormat.JPEG, 95, it) } == true
+        frame.recycle()
+        if (written) resolver.update(out, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
+        else resolver.delete(out, null, null)
+        written
+    }.onFailure { Log.w("VideoPlayer", "frame capture failed", it) }.getOrDefault(false)
 }
 
 /** Two arcs chasing each other round the centre button while a video loads. */
@@ -411,8 +376,9 @@ private fun VideoLoader(modifier: Modifier = Modifier) {
 
 private val Tabular = TextStyle(fontFamily = app.gallery.ui.theme.AppFont, fontFeatureSettings = "tnum")
 
+/** "00:03", "01:23", "1:02:03", as Samsung Gallery writes video times. */
 private fun formatTime(ms: Long): String {
     val s = (ms / 1000).coerceAtLeast(0)
     val h = s / 3600
-    return if (h > 0) String.format(Locale.ROOT, "%d:%02d:%02d", h, (s / 60) % 60, s % 60) else String.format(Locale.ROOT, "%d:%02d", s / 60, s % 60)
+    return if (h > 0) String.format(Locale.ROOT, "%d:%02d:%02d", h, (s / 60) % 60, s % 60) else String.format(Locale.ROOT, "%02d:%02d", s / 60, s % 60)
 }

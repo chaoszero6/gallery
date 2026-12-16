@@ -6,6 +6,12 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
@@ -96,6 +102,7 @@ import app.gallery.ui.sharedMediaIf
 import app.gallery.ui.theme.G
 import app.gallery.ui.theme.Sym
 import coil3.compose.AsyncImage
+import coil3.compose.AsyncImagePainter
 import coil3.request.ImageRequest
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -137,18 +144,43 @@ fun ViewerContent(
     val scope = rememberCoroutineScope()
     var chrome by remember { mutableStateOf(true) }
     var video by remember { mutableStateOf<VideoState?>(null) }
+    /** The thumbnail strip is being dragged through the photos: videos passing by do not start. */
+    var gliding by remember { mutableStateOf(false) }
+    /** The playing video was tapped in the strip and is unrolled into its frames; a new item starts small again. */
+    var stripExpanded by remember { mutableStateOf(false) }
+    LaunchedEffect(pager.currentPage) { stripExpanded = false }
     val settled = transitionSettled()
     var details by remember { mutableStateOf(false) }
     var slideshow by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     val zoom = remember { mutableStateMapOf<Int, Float>() }
     val dragY = remember { Animatable(0f) }
+    /**
+     * How far the details are pulled up: 0 = photo fills the screen, 1 = details open. The photo's
+     * height and the details sheet both follow this one value, during the drag and while it
+     * settles, so they move together with the finger (it used to jump when the finger lifted).
+     */
+    val reveal = remember { Animatable(0f) }
+    val revealSpring = remember { spring<Float>(dampingRatio = 0.9f, stiffness = 320f) }
+    /** Speed of the finger when it let go, carried into the settle animation. */
+    val releaseSpeed = remember { floatArrayOf(0f) }
     val density = LocalDensity.current
+    val context = LocalContext.current
     val account by c.accounts.account.collectAsState()
+    // The photo flies in first; the buttons fade in once it is on its way (as in Samsung Gallery).
+    var entered by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { entered = true }
     val current = items.getOrNull(pager.currentPage.coerceIn(items.indices)) ?: return
     val bg by animateColorAsState(if (chrome && !details) G.colors.background else if (details) G.colors.background else Color.Black, label = "bg")
 
     BackHandler(details) { details = false }
+    LaunchedEffect(details) {
+        val v = releaseSpeed[0]
+        releaseSpeed[0] = 0f
+        reveal.animateTo(if (details) 1f else 0f, revealSpring, v)
+    }
+    val revealing by remember { derivedStateOf { reveal.value > 0.02f } }
+    val sheetShown by remember { derivedStateOf { reveal.value > 0f } }
     BackHandler(slideshow) { slideshow = false; chrome = true }
 
     LaunchedEffect(pager.currentPage) { ViewerFocus.key = items.getOrNull(pager.currentPage)?.key }
@@ -163,9 +195,10 @@ fun ViewerContent(
 
     BoxWithConstraints(Modifier.fillMaxSize().background(bg)) {
         val h = maxHeight
-        val pagerH by animateDpAsState(if (details) h * 0.42f else h, label = "pagerH")
         val dismissPx = with(density) { 160.dp.toPx() }
-        val detailsPx = with(density) { 90.dp.toPx() }
+        val fullPx = constraints.maxHeight.toFloat()
+        /** Height of the details sheet = how far the photo's bottom edge travels. */
+        val sheetPx = fullPx * 0.58f
 
         HorizontalPager(
             state = pager,
@@ -173,34 +206,68 @@ fun ViewerContent(
             key = { items[it].key },
             modifier = Modifier
                 .fillMaxWidth()
-                .height(pagerH)
+                // Height read while measuring, so following the finger does not recompose the page.
+                .layout { measurable, c ->
+                    val hh = (c.maxHeight - reveal.value * c.maxHeight * 0.58f).roundToInt()
+                    val p = measurable.measure(c.copy(minHeight = hh, maxHeight = hh))
+                    layout(p.width, hh) { p.place(0, 0) }
+                }
                 .offset { IntOffset(0, dragY.value.roundToInt()) }
                 .pointerInput(details) {
-                    // Vertical swipes on an unzoomed photo: down closes the viewer, up shows details.
+                    // Vertical swipes on an unzoomed photo: down closes the viewer (or the details),
+                    // up pulls the details sheet in under the photo.
+                    val startedOpen = details
+                    val tracker = VelocityTracker()
+                    var pull = 0f
+                    var travelled = 0f
                     detectVerticalDragGestures(
+                        onDragStart = {
+                            tracker.resetTracking()
+                            travelled = 0f
+                            pull = dragY.value - reveal.value * sheetPx
+                        },
                         onDragEnd = {
+                            val vy = tracker.calculateVelocity().y
                             val y = dragY.value
+                            val r = reveal.value
                             scope.launch {
-                                when {
-                                    !details && y > dismissPx -> onBack()
-                                    !details && y < -detailsPx -> { details = true; dragY.snapTo(0f) }
-                                    details && y > detailsPx -> { details = false; dragY.snapTo(0f) }
-                                    else -> dragY.animateTo(0f)
+                                if (!startedOpen && r == 0f && y > dismissPx) { onBack(); return@launch }
+                                launch { dragY.animateTo(0f) }
+                                val open = when {
+                                    vy < -900f -> r > 0f // flicked up
+                                    vy > 900f -> false // flicked down
+                                    startedOpen -> r > 0.8f
+                                    else -> r > 0.2f
                                 }
+                                if (open != details) { releaseSpeed[0] = -vy / sheetPx; details = open }
+                                else reveal.animateTo(if (open) 1f else 0f, revealSpring, -vy / sheetPx)
                             }
                         },
-                        onDragCancel = { scope.launch { dragY.animateTo(0f) } },
+                        onDragCancel = {
+                            scope.launch {
+                                launch { dragY.animateTo(0f) }
+                                reveal.animateTo(if (details) 1f else 0f, revealSpring)
+                            }
+                        },
                     ) { change, dy ->
                         if ((zoom[pager.currentPage] ?: 0f) > 0.01f) return@detectVerticalDragGestures
                         change.consume()
-                        scope.launch { dragY.snapTo(dragY.value + dy) }
+                        // The page moves under the finger, so speed is tracked from the distance dragged.
+                        travelled += dy
+                        tracker.addPosition(change.uptimeMillis, Offset(0f, travelled))
+                        pull += dy
+                        val p = pull
+                        scope.launch {
+                            if (p >= 0f) { reveal.snapTo(0f); dragY.snapTo(if (startedOpen) 0f else p) }
+                            else { dragY.snapTo(0f); reveal.snapTo((-p / sheetPx).coerceIn(0f, 1f)) }
+                        }
                     }
                 },
         ) { page ->
             val m = items[page]
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 if (m.isVideo) {
-                    val isCurrent = pager.currentPage == page && pager.isScrollInProgress.not()
+                    val isCurrent = pager.currentPage == page && !pager.isScrollInProgress && !gliding
                     var started by remember(m.key) { mutableStateOf(autoplay) }
                     // The preview stays underneath as the shared element and as the "shutter" until the
                     // first video frame is drawn, so opening and closing animate like a photo.
@@ -221,15 +288,19 @@ fun ViewerContent(
             }
         }
 
-        // Details panel under the shrunken photo.
-        AnimatedVisibility(details, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.align(Alignment.BottomCenter)) {
-            Column(Modifier.fillMaxWidth().height(h * 0.58f).background(G.colors.background).verticalScroll(rememberScrollState())) {
+        // Details sheet: rises from the bottom edge exactly as far as the photo has given way.
+        if (sheetShown || details) {
+            Column(
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(h * 0.58f)
+                    .offset { IntOffset(0, ((1f - reveal.value) * sheetPx).roundToInt()) }
+                    .background(G.colors.background).verticalScroll(rememberScrollState()),
+            ) {
                 if (actions != null) DetailsPanel(current, actions)
             }
         }
 
         // Top chrome.
-        AnimatedVisibility(chrome && !slideshow, enter = fadeIn(), exit = fadeOut()) {
+        AnimatedVisibility(entered && chrome && !slideshow, enter = fadeIn(tween(160, delayMillis = if (settled) 0 else 180)), exit = fadeOut(tween(120))) {
             Row(Modifier.fillMaxWidth().statusBarsPadding().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                 CircleBackButton { if (details) details = false else onBack() }
                 Box(Modifier.weight(1f))
@@ -255,11 +326,26 @@ fun ViewerContent(
         }
 
         // Filmstrip + bottom actions.
-        AnimatedVisibility(chrome && !details && !slideshow, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.align(Alignment.BottomCenter)) {
+        AnimatedVisibility(
+            entered && chrome && !details && !revealing && !slideshow,
+            enter = fadeIn(tween(160, delayMillis = if (settled) 0 else 70)), exit = fadeOut(tween(120)),
+            modifier = Modifier.align(Alignment.BottomCenter),
+        ) {
             Column(Modifier.navigationBarsPadding().padding(bottom = 10.dp)) {
-                val v = video
-                if (current.isVideo && v != null) VideoSeekBar(v)
-                else Filmstrip(items, pager.currentPage) { i -> scope.launch { pager.scrollToPage(i) } }
+                val v = video?.takeIf { current.isVideo }
+                if (v != null) VideoControls(
+                    v,
+                    onCapture = if (current.localUri != null && android.os.Build.VERSION.SDK_INT >= 29) {
+                        {
+                            val at = v.shownMs
+                            scope.launch {
+                                val ok = captureVideoFrame(context, current, at)
+                                android.widget.Toast.makeText(context, if (ok) "Saved to Video captures" else "Couldn't capture this frame", android.widget.Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    } else null,
+                )
+                Filmstrip(items, pager, v, expanded = stripExpanded, onExpand = { stripExpanded = it }, onGlide = { gliding = it })
                 if (actions != null) FloatingActionPill(Modifier.padding(top = 10.dp)) {
                     PillAction(if (current.isFavorite) Sym.FavoriteFilled else Sym.Favorite, null, tint = if (current.isFavorite) Color(0xFFFF4D5E) else null) {
                         actions.setFavorite(listOf(current), !current.isFavorite)
@@ -324,11 +410,19 @@ private fun SharedPreview(m: MediaItem, size: Int, shared: Boolean, visible: Boo
     }
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         AsyncImage(
-            previewRequest(m, size), m.name, contentScale = ContentScale.Fit,
+            // The box has the photo's own shape, so Crop shows all of it; while the box morphs from
+            // the square grid tile during the open and close animation, Crop keeps it filled.
+            previewRequest(m, size), m.name, contentScale = if (aspect > 0f) ContentScale.Crop else ContentScale.Fit,
             onState = { st ->
                 // Decoded thumbnails are already rotated upright, so trust them over MediaStore sizes.
                 val sz = st.painter?.intrinsicSize
-                if (sz != null && sz.isSpecified && sz.width > 0f && sz.height > 0f) aspect = sz.width / sz.height
+                if (sz != null && sz.isSpecified && sz.width > 0f && sz.height > 0f) {
+                    val shown = sz.width / sz.height
+                    // The grid thumbnail shown while loading can be a square crop (Nextcloud): that one
+                    // does not decide the shape, or the photo opened as a square and then jumped.
+                    val squareStandIn = st !is AsyncImagePainter.State.Success && kotlin.math.abs(shown - 1f) < 0.03f
+                    if (!squareStandIn || aspect == 0f) aspect = shown
+                }
             },
             modifier = (if (aspect > 0f) Modifier.aspectRatio(aspect) else Modifier.fillMaxSize())
                 .sharedMediaIf(shared, m.key)
@@ -348,34 +442,6 @@ private fun LiveBadge(m: MediaItem, modifier: Modifier) {
     if (playing) {
         Box(Modifier.fillMaxSize().clickable { playing = false }) {
             VideoPlayer(m, playing = true, showControls = false, loop = true, overrideUrl = c.api.livePhotoUrl(m.remoteFileId!!, m.liveId!!), modifier = Modifier.fillMaxSize())
-        }
-    }
-}
-
-/** Thumbnail strip above the action bar; the current photo is shown larger. */
-@Composable
-private fun Filmstrip(items: List<MediaItem>, current: Int, onPick: (Int) -> Unit) {
-    val c = LocalContainer.current
-    val state = rememberLazyListState()
-    LaunchedEffect(current) {
-        val vis = state.layoutInfo.visibleItemsInfo.size.coerceAtLeast(9)
-        state.animateScrollToItem((current - vis / 2).coerceAtLeast(0))
-    }
-    LazyRow(
-        state = state,
-        contentPadding = PaddingValues(horizontal = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(3.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.fillMaxWidth().height(58.dp),
-    ) {
-        itemsIndexed(items, key = { _, m -> m.key }) { i, m ->
-            val sel = i == current
-            AsyncImage(
-                c.images.thumb(m, 256), null, contentScale = ContentScale.Crop,
-                modifier = Modifier.width(if (sel) 46.dp else 34.dp).height(if (sel) 56.dp else 46.dp).clip(RoundedCornerShape(4.dp))
-                    .let { if (sel) it.border(2.dp, Color.White, RoundedCornerShape(4.dp)) else it }
-                    .clickable { onPick(i) },
-            )
         }
     }
 }

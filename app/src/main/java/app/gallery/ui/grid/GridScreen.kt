@@ -1,6 +1,7 @@
 package app.gallery.ui.grid
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -45,6 +46,8 @@ import app.gallery.ui.LocalContainer
 import app.gallery.ui.NavArgs
 import app.gallery.ui.actions.NameDialog
 import app.gallery.ui.actions.rememberMediaActions
+import app.gallery.ui.components.ChromeFadeIn
+import app.gallery.ui.components.ChromeFadeOut
 import app.gallery.ui.components.CircleBackButton
 import app.gallery.ui.components.DefaultGridLevel
 import app.gallery.ui.components.EmptyState
@@ -122,13 +125,20 @@ fun GridScreen(nav: NavController, id: String?) {
             )
         }
         TopFade(Modifier.align(Alignment.TopCenter), height = 90.dp)
-        if (selection.active && list != null) {
-            SelectionTopBar(selection, list.map { it.key }, Modifier.statusBarsPadding().padding(top = 10.dp))
-            val selected = list.filter { selection.isSelected(it.key) }
-            SelectionBottomBar(selected, actions, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 10.dp))
-        } else {
+        // The page's buttons and the selection bars cross-fade.
+        val selecting = selection.active && list != null
+        AnimatedVisibility(selecting, enter = ChromeFadeIn, exit = ChromeFadeOut) {
+            SelectionTopBar(selection, list.orEmpty().map { it.key }, Modifier.statusBarsPadding().padding(top = 10.dp))
+        }
+        AnimatedVisibility(selecting, enter = ChromeFadeIn, exit = ChromeFadeOut, modifier = Modifier.align(Alignment.BottomCenter)) {
+            val selected = list.orEmpty().filter { selection.isSelected(it.key) }
+            SelectionBottomBar(selected, actions, Modifier.navigationBarsPadding().padding(bottom = 10.dp), active = selecting)
+        }
+        AnimatedVisibility(!selecting, enter = ChromeFadeIn, exit = ChromeFadeOut) {
             CircleBackButton(Modifier.statusBarsPadding().padding(12.dp)) { nav.popBackStack() }
-            TopIconPill(Modifier.align(Alignment.TopEnd).statusBarsPadding().padding(top = 12.dp, end = 12.dp)) {
+        }
+        AnimatedVisibility(!selecting, enter = ChromeFadeIn, exit = ChromeFadeOut, modifier = Modifier.align(Alignment.TopEnd)) {
+            TopIconPill(Modifier.statusBarsPadding().padding(top = 12.dp, end = 12.dp)) {
                 Box {
                     PillIcon(Sym.MoreVert, "More options") { menu = true }
                     DropdownMenu(menu, { menu = false }) {

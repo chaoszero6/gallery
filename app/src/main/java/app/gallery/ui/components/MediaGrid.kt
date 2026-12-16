@@ -1,7 +1,10 @@
 package app.gallery.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -397,9 +400,16 @@ private fun DateHeader(h: GridEntry.Header, selection: SelectionState, compact: 
             .padding(start = 14.dp, end = 14.dp, top = if (compact) 18.dp else 22.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (selection.active) {
-            SelectMark(allSelected, dark = true)
-            HGap(12)
+        // The date slides right to make room for its circle.
+        AnimatedVisibility(
+            selection.active,
+            enter = expandHorizontally(tween(200), expandFrom = Alignment.Start) + fadeIn(tween(200)),
+            exit = shrinkHorizontally(tween(160), shrinkTowards = Alignment.Start) + fadeOut(tween(120)),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                SelectMark(allSelected, dark = true)
+                HGap(12)
+            }
         }
         Text(h.label, fontSize = if (compact) 13.sp else 14.sp, fontWeight = FontWeight.Bold, color = G.colors.text)
         if (h.sub != null) {

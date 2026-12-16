@@ -12,6 +12,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionLayout
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
@@ -128,10 +129,12 @@ class MainActivity : ComponentActivity() {
                 NavHost(
                     navController = nav,
                     startDestination = Routes.HOME,
-                    enterTransition = { fadeIn() },
-                    exitTransition = { fadeOut() },
-                    popEnterTransition = { fadeIn() },
-                    popExitTransition = { fadeOut() },
+                    // Opening or closing a photo swaps the pages almost at once (the photo itself
+                    // flies between tile and viewer for MediaFlightMs); other pages cross-fade.
+                    enterTransition = { if (viewerInvolved()) fadeIn(tween(90)) else fadeIn() },
+                    exitTransition = { if (viewerInvolved()) fadeOut(tween(90)) else fadeOut() },
+                    popEnterTransition = { if (viewerInvolved()) fadeIn(tween(90)) else fadeIn() },
+                    popExitTransition = { if (viewerInvolved()) fadeOut(tween(90)) else fadeOut() },
                     // Navigation's default back animation shrinks the whole page to 70%; Samsung Gallery
                     // just fades the page while the photo flies back to its thumbnail.
                     predictivePopEnterTransition = { fadeIn() },
@@ -151,6 +154,9 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    private fun androidx.compose.animation.AnimatedContentTransitionScope<NavBackStackEntry>.viewerInvolved(): Boolean =
+        initialState.destination.route == Routes.VIEWER || targetState.destination.route == Routes.VIEWER
 
     private fun androidx.navigation.NavGraphBuilder.screen(route: String, content: @Composable (NavBackStackEntry) -> Unit) {
         composable(route) { entry ->

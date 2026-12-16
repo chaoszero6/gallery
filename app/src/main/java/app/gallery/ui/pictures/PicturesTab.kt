@@ -2,6 +2,8 @@ package app.gallery.ui.pictures
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.layout.Box
@@ -50,6 +52,8 @@ import app.gallery.ui.LocalContainer
 import app.gallery.ui.Routes
 import app.gallery.ui.actions.rememberMediaActions
 import app.gallery.ui.components.BottomFade
+import app.gallery.ui.components.ChromeFadeIn
+import app.gallery.ui.components.ChromeFadeOut
 import app.gallery.ui.components.DefaultGridLevel
 import app.gallery.ui.components.EmptyState
 import app.gallery.ui.components.MediaGrid
@@ -131,12 +135,21 @@ fun PicturesTab(nav: NavController, onSelectionMode: (Boolean) -> Unit) {
         TopFade(Modifier.align(Alignment.TopCenter))
         BottomFade(Modifier.align(Alignment.BottomCenter))
 
-        if (selection.active) {
-            val selected = selection.keys.mapNotNull { k -> c.media.item(k) }
+        // The page's buttons and the selection bars cross-fade. The selection action bar sits exactly
+        // under the tab bar (same shape), which fades away over it, so only the contents seem to change.
+        val selecting = selection.active
+        AnimatedVisibility(selecting, enter = ChromeFadeIn, exit = ChromeFadeOut) {
             SelectionTopBar(selection, items.map { it.key }, Modifier.statusBarsPadding().padding(top = 10.dp))
-            SelectionBottomBar(selected, actions, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 10.dp))
-        } else {
-            Row(Modifier.align(Alignment.TopEnd).statusBarsPadding().padding(top = 10.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        }
+        AnimatedVisibility(
+            selecting, enter = EnterTransition.None, exit = fadeOut(tween(1, delayMillis = 200)),
+            modifier = Modifier.align(Alignment.BottomCenter),
+        ) {
+            val selected = selection.keys.mapNotNull { k -> c.media.item(k) }
+            SelectionBottomBar(selected, actions, Modifier.navigationBarsPadding().padding(bottom = 10.dp), active = selecting)
+        }
+        AnimatedVisibility(!selecting, enter = ChromeFadeIn, exit = ChromeFadeOut, modifier = Modifier.align(Alignment.TopEnd)) {
+            Row(Modifier.statusBarsPadding().padding(top = 10.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 AnimatedVisibility(syncing, enter = fadeIn(), exit = fadeOut()) {
                     CircularProgressIndicator(Modifier.padding(end = 12.dp).size(20.dp), strokeWidth = 2.dp, color = G.colors.textSecondary)
                 }

@@ -1,5 +1,8 @@
 package app.gallery.ui.components
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
@@ -18,11 +21,13 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -90,26 +95,49 @@ fun MediaThumb(
         } else if (item.isRemoteOnly) {
             Icon(Icons.Rounded.Cloud, null, Modifier.align(Alignment.TopEnd).padding(2.dp).size(10.dp), tint = Color.White.copy(alpha = 0.9f))
         }
-        if (selecting) {
-            if (selected) Box(Modifier.fillMaxSize().background(Color(0x22000000)))
-            SelectMark(selected, Modifier.align(Alignment.TopStart).padding(6.dp), small = compact)
+        // Entering selection mode, the circles grow in on every tile (as in Samsung Gallery). A tile
+        // that scrolls into view while selecting starts at 1, so it does not animate.
+        val marks by animateFloatAsState(if (selecting) 1f else 0f, tween(200), label = "marks")
+        val dim by animateFloatAsState(if (selecting && selected) 1f else 0f, tween(150), label = "dim")
+        if (dim > 0f) Box(Modifier.fillMaxSize().graphicsLayer { alpha = dim }.background(Color(0x33000000)))
+        if (marks > 0f) {
+            SelectMark(
+                selected,
+                Modifier.align(Alignment.TopStart).padding(6.dp).graphicsLayer {
+                    alpha = marks
+                    scaleX = 0.5f + 0.5f * marks
+                    scaleY = 0.5f + 0.5f * marks
+                },
+                small = compact,
+            )
             if (onExpand != null && !compact) {
-                Icon(Icons.Rounded.OpenInFull, "Open", Modifier.align(Alignment.BottomEnd).padding(5.dp).size(18.dp), tint = Color.White)
+                Icon(Icons.Rounded.OpenInFull, "Open", Modifier.align(Alignment.BottomEnd).padding(5.dp).size(18.dp).graphicsLayer { alpha = marks }, tint = Color.White)
             }
         }
     }
 }
 
+/** Selection circle; ticking it pops a blue check in, unticking shrinks it away. */
 @Composable
 fun SelectMark(checked: Boolean, modifier: Modifier = Modifier, small: Boolean = false, dark: Boolean = false) {
     val s = if (small) 16.dp else 22.dp
-    if (checked) {
-        Box(modifier.size(s).clip(CircleShape).background(Color(0xFF3E7BF6)), contentAlignment = Alignment.Center) {
-            Icon(Icons.Rounded.Check, null, Modifier.size(s - 6.dp), tint = Color.White)
+    val on by animateFloatAsState(
+        if (checked) 1f else 0f,
+        if (checked) spring(dampingRatio = 0.5f, stiffness = 900f) else tween(110),
+        label = "check",
+    )
+    Box(modifier.size(s), contentAlignment = Alignment.Center) {
+        if (on < 1f) {
+            val c = if (dark) Color(0xFF8E8E93) else Color.White
+            Box(Modifier.fillMaxSize().clip(CircleShape).background(Color(0x33000000)).border(1.6.dp, c, CircleShape))
         }
-    } else {
-        val c = if (dark) Color(0xFF8E8E93) else Color.White
-        Box(modifier.size(s).clip(CircleShape).background(Color(0x33000000)).border(1.6.dp, c, CircleShape))
+        if (on > 0f) {
+            Box(
+                Modifier.fillMaxSize().graphicsLayer { scaleX = on; scaleY = on; alpha = on.coerceIn(0f, 1f) }
+                    .clip(CircleShape).background(Color(0xFF3E7BF6)),
+                contentAlignment = Alignment.Center,
+            ) { Icon(Icons.Rounded.Check, null, Modifier.size(s - 6.dp), tint = Color.White) }
+        }
     }
 }
 

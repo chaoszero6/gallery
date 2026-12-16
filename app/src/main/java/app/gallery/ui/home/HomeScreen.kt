@@ -2,6 +2,8 @@ package app.gallery.ui.home
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
@@ -91,7 +93,8 @@ fun HomeScreen(nav: NavController) {
                 else -> CollectionsTab(nav)
             }
         }
-        if (!hideBar) {
+        // In selection mode the tab bar fades away over the selection actions, which have the same shape.
+        AnimatedVisibility(!hideBar, enter = fadeIn(tween(200)), exit = fadeOut(tween(200)), modifier = Modifier.align(Alignment.BottomCenter)) {
             FloatingPillBar(
                 tabs = listOf(
                     PillTab("Pictures", Sym.Pictures, Sym.PicturesFilled),
@@ -101,7 +104,7 @@ fun HomeScreen(nav: NavController) {
                 ),
                 selected = if (menu) 3 else tab,
                 onSelect = { if (it == 3) menu = true else tab = it },
-                modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 10.dp),
+                modifier = Modifier.navigationBarsPadding().padding(bottom = 10.dp),
             )
         }
         if (menu) MenuSheet(nav, onDismiss = { menu = false })
