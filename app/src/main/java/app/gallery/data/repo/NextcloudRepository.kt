@@ -9,6 +9,7 @@ import app.gallery.data.nextcloud.DavClient
 import app.gallery.data.nextcloud.LoginFlow
 import app.gallery.data.nextcloud.MemoriesApi
 import app.gallery.data.nextcloud.ServerConfig
+import app.gallery.data.nextcloud.ServerTrust
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -22,6 +23,7 @@ class NextcloudRepository(
     private val api: MemoriesApi,
     private val dav: DavClient,
     private val login: LoginFlow,
+    private val trust: ServerTrust,
     private val db: GalleryDb,
     private val scope: CoroutineScope,
 ) {
@@ -48,7 +50,24 @@ class NextcloudRepository(
             .getOrNull() ?: _config.value
     }
 
-    suspend fun startLogin(server: String): LoginFlow.Started = login.start(server)
+    suspend fun startLogin(server: String, allowSelfSigned: Boolean): LoginFlow.Started {
+        checkCertificate(server, allowSelfSigned)
+        return login.start(server)
+    }
+
+    /** With [allowSelfSigned], accepts the certificate the server shows now, and only that one. */
+    private suspend fun checkCertificate(server: String, allowSelfSigned: Boolean) {
+        trust.signingIn = null
+        if (allowSelfSigned) trust.signingIn = ServerTrust.untrustedCertificate(login.normalizeServer(server))
+    }
+
+    /** The signed-in server's current certificate, or null if the phone trusts it without help. */
+    suspend fun currentCertificate(): String? = accounts.account.value?.let { ServerTrust.untrustedCertificate(it.server) }
+
+    /** Replaces the allowed certificate, after the user renewed it on the server. */
+    fun allowCertificate(sha256: String?) {
+        accounts.account.value?.let { accounts.save(it.copy(certSha256 = sha256)) }
+    }
 
     /** Waits for browser approval, checks the server, and stores the account. */
     suspend fun completeLogin(started: LoginFlow.Started): Account {
@@ -57,8 +76,10 @@ class NextcloudRepository(
     }
 
     /** Sign-in with an app password typed by the user (Settings > Security > Devices & sessions). */
-    suspend fun loginWithAppPassword(server: String, user: String, appPassword: String): Account =
-        finishLogin(LoginFlow.Credentials2(login.normalizeServer(server), user.trim(), appPassword.trim()))
+    suspend fun loginWithAppPassword(server: String, user: String, appPassword: String, allowSelfSigned: Boolean): Account {
+        checkCertificate(server, allowSelfSigned)
+        return finishLogin(LoginFlow.Credentials2(login.normalizeServer(server), user.trim(), appPassword.trim()))
+    }
 
     private suspend fun finishLogin(creds: LoginFlow.Credentials2): Account {
         val account = login.finish(creds)
@@ -66,7 +87,8 @@ class NextcloudRepository(
         if (major in 1 until LoginFlow.MIN_MEMORIES_MAJOR) {
             throw IllegalStateException("Memories ${account.memoriesVersion} is too old. Please update Memories to version ${LoginFlow.MIN_MEMORIES_MAJOR} or newer.")
         }
-        accounts.save(account)
+        accounts.save(account.copy(certSha256 = trust.signingIn))
+        trust.signingIn = null
         refreshConfig()
         scope.launch { refreshClusters() }
         return account

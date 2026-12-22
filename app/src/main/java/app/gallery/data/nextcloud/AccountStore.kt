@@ -26,6 +26,8 @@ data class Account(
     val memoriesBase: String,
     val memoriesVersion: String = "",
     val displayName: String = "",
+    /** SHA-256 of the self-signed certificate the user allowed, or null for normal checks only. */
+    val certSha256: String? = null,
 ) {
     val apiBase: String get() = memoriesBase + "api/"
     val davFiles: String get() = "$server/remote.php/dav/files/${enc(uid)}"

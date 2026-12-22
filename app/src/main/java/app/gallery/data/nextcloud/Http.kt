@@ -48,11 +48,12 @@ class AuthInterceptor(private val account: () -> Account?) : Interceptor {
     }
 }
 
-fun baseHttpClient(account: () -> Account?): OkHttpClient = OkHttpClient.Builder()
+fun baseHttpClient(trust: ServerTrust? = null, account: () -> Account?): OkHttpClient = OkHttpClient.Builder()
     .connectTimeout(10, TimeUnit.SECONDS) // a server that is down should not hold anything up for long
     .readTimeout(60, TimeUnit.SECONDS)
     .writeTimeout(120, TimeUnit.SECONDS)
     .addInterceptor(AuthInterceptor(account))
+    .apply { (trust ?: ServerTrust { account()?.certSha256 }).applyTo(this) }
     .build()
 
 suspend fun Call.await(): Response = suspendCancellableCoroutine { cont ->

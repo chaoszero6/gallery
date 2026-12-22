@@ -11,6 +11,7 @@ import app.gallery.data.nextcloud.AccountStore
 import app.gallery.data.nextcloud.DavClient
 import app.gallery.data.nextcloud.LoginFlow
 import app.gallery.data.nextcloud.MemoriesApi
+import app.gallery.data.nextcloud.ServerTrust
 import app.gallery.data.nextcloud.baseHttpClient
 import app.gallery.data.repo.ActionsRepository
 import app.gallery.data.repo.MediaRepository
@@ -28,13 +29,14 @@ class AppContainer(val context: Context) {
     val db = GalleryDb.create(context)
     val settings = Settings(context)
     val accounts = AccountStore(context)
-    val http = baseHttpClient { accounts.account.value }
+    private val trust = ServerTrust { accounts.account.value?.certSha256 }
+    val http = baseHttpClient(trust) { accounts.account.value }
     val api = MemoriesApi(http) { accounts.account.value }
     val dav = DavClient(http) { accounts.account.value }
     val login = LoginFlow(http, api)
     val mediaStore = MediaStoreSource(context)
     val media = MediaRepository(db, mediaStore, api, accounts, scope)
-    val nextcloud = NextcloudRepository(accounts, api, dav, login, db, scope)
+    val nextcloud = NextcloudRepository(accounts, api, dav, login, trust, db, scope)
     val actions = ActionsRepository(context, db, api, dav, nextcloud, media)
     val uploadEngine = UploadEngine(dav, db.uploads())
     val backup = BackupRepository(context, db, settings, dav, accounts, media)

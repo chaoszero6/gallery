@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -47,6 +48,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -58,6 +60,7 @@ import app.gallery.data.db.BucketRow
 import app.gallery.data.db.UploadRecord
 import app.gallery.data.model.MediaSource
 import app.gallery.data.nextcloud.LoginFlow
+import app.gallery.data.nextcloud.ServerTrust
 import app.gallery.data.settings.BackupSettings
 import app.gallery.ui.GridArgs
 import app.gallery.ui.LocalContainer
@@ -116,6 +119,7 @@ private fun SignIn() {
     var user by remember { mutableStateOf("") }
     var pass by remember { mutableStateOf("") }
     var manual by remember { mutableStateOf(false) }
+    var selfSigned by remember { mutableStateOf(false) }
     var waiting by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var job by remember { mutableStateOf<Job?>(null) }
@@ -134,8 +138,20 @@ private fun SignIn() {
                     pass, { pass = it }, label = { Text("App password") }, singleLine = true, visualTransformation = PasswordVisualTransformation(),
                     modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
                 )
-                Text("Create one in Nextcloud: Settings › Security › Devices & sessions.", fontSize = 11.sp, color = G.colors.textSecondary, modifier = Modifier.padding(top = 6.dp))
+                Text("Create one in Nextcloud: Settings › Security › Devices & sessions. It also works with two-factor sign-in, without a code.", fontSize = 11.sp, color = G.colors.textSecondary, modifier = Modifier.padding(top = 6.dp))
             }
+            Row(
+                Modifier.fillMaxWidth().padding(top = 8.dp).toggleable(selfSigned, enabled = waiting == null, role = Role.Checkbox) { selfSigned = it },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Checkbox(selfSigned, null, Modifier.padding(top = 10.dp, bottom = 10.dp, end = 12.dp), enabled = waiting == null)
+                Text("Allow self-signed certificate", fontSize = 13.5.sp, color = G.colors.text)
+            }
+            if (selfSigned) Text(
+                "The app will remember the certificate your server shows now and accept only that one. Connect from a network you trust." +
+                    if (manual) "" else " Your browser will show its own warning before the sign-in page.",
+                fontSize = 11.sp, color = G.colors.textSecondary,
+            )
             error?.let { Text(it, color = G.colors.danger, fontSize = 12.sp, modifier = Modifier.padding(top = 10.dp)) }
             waiting?.let {
                 Row(Modifier.padding(top = 14.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -155,10 +171,10 @@ private fun SignIn() {
                         try {
                             if (manual) {
                                 waiting = "Checking…"
-                                c.nextcloud.loginWithAppPassword(server, user, pass)
+                                c.nextcloud.loginWithAppPassword(server, user, pass, selfSigned)
                             } else {
                                 waiting = "Opening your server…"
-                                val started = c.nextcloud.startLogin(server)
+                                val started = c.nextcloud.startLogin(server, selfSigned)
                                 CustomTabsIntent.Builder().build().launchUrl(context, Uri.parse(started.loginUrl))
                                 waiting = "Approve access in your browser…"
                                 c.nextcloud.completeLogin(started)
@@ -168,7 +184,11 @@ private fun SignIn() {
                         } catch (e: kotlinx.coroutines.CancellationException) {
                             throw e
                         } catch (e: Exception) {
-                            error = e.message ?: e.javaClass.simpleName
+                            error = when {
+                                !ServerTrust.isCertificateError(e) -> e.message ?: e.javaClass.simpleName
+                                selfSigned -> "The server's certificate changed or belongs to another address. Check the server address and try again."
+                                else -> "This server's certificate isn't trusted by your phone. If it is your own server with a self-signed certificate, turn on \"Allow self-signed certificate\"."
+                            }
                         } finally {
                             waiting = null
                         }
@@ -178,7 +198,7 @@ private fun SignIn() {
         }
     }
     Text(
-        "Requires the Memories app (version ${LoginFlow.MIN_MEMORIES_MAJOR} or newer) on your Nextcloud.",
+        "Accounts with two-factor sign-in work: enter your code in the browser as usual. Requires the Memories app (version ${LoginFlow.MIN_MEMORIES_MAJOR} or newer) on your Nextcloud.",
         fontSize = 11.sp, color = G.colors.textSecondary, modifier = Modifier.padding(start = 30.dp, end = 30.dp, top = 10.dp),
     )
 }
@@ -196,6 +216,7 @@ private fun Connected(nav: NavController) {
     val syncing by c.media.syncing.collectAsState()
     val lastErr by c.media.lastError.collectAsState()
     var confirmDisconnect by remember { mutableStateOf(false) }
+    var newCert by remember { mutableStateOf<String?>(null) }
     var editDest by remember { mutableStateOf(false) }
     var showFolders by remember { mutableStateOf(false) }
     var showSyncFolders by remember { mutableStateOf(false) }
@@ -245,6 +266,23 @@ private fun Connected(nav: NavController) {
         }
         RowDivider()
         SettingRow("Refresh library", if (syncing) "Refreshing…" else "Reload the Memories timeline") { scope.launch { c.media.syncRemote(force = true); c.nextcloud.refreshClusters() } }
+        if (a.certSha256 != null) {
+            RowDivider()
+            SettingRow("Self-signed certificate", "Only the certificate allowed at sign-in is accepted. Tap if you replaced it on your server.") {
+                scope.launch {
+                    runCatching { c.nextcloud.currentCertificate() }
+                        .onSuccess { now ->
+                            if (now != null && now != a.certSha256) newCert = now
+                            else {
+                                if (now == null) c.nextcloud.allowCertificate(null) // a normal, trusted certificate now
+                                val msg = if (now == null) "Your phone trusts this server's certificate now" else "The certificate hasn't changed"
+                                android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
+                            }
+                        }
+                        .onFailure { android.widget.Toast.makeText(context, "Can't reach the server: ${it.message}", android.widget.Toast.LENGTH_LONG).show() }
+                }
+            }
+        }
         RowDivider()
         SettingRow("Disconnect", "Removes the account from this phone. Nothing is deleted on the server.") { confirmDisconnect = true }
     }
@@ -394,6 +432,21 @@ private fun Connected(nav: NavController) {
 
     if (editDest) NameDialog("Upload to", "Folder on Nextcloud", s.destRoot, onCancel = { editDest = false }) {
         editDest = false; update { c.settings.setDestRoot(it) }
+    }
+    newCert?.let { cert ->
+        AlertDialog(
+            onDismissRequest = { newCert = null },
+            title = { Text("Allow the new certificate?") },
+            text = {
+                Text(
+                    "Your server shows a different certificate than before. Allow it only if you replaced it yourself; otherwise someone may be intercepting the connection.\n\n" +
+                        "New SHA-256:\n${ServerTrust.display(cert)}\n\nAllowed until now:\n${a.certSha256?.let(ServerTrust::display)}",
+                    fontSize = 13.sp,
+                )
+            },
+            confirmButton = { TextButton({ newCert = null; c.nextcloud.allowCertificate(cert); c.media.requestRemoteSync() }) { Text("Allow") } },
+            dismissButton = { TextButton({ newCert = null }) { Text("Cancel") } },
+        )
     }
     if (confirmDisconnect) AlertDialog(
         onDismissRequest = { confirmDisconnect = false },

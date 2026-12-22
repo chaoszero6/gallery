@@ -60,6 +60,8 @@ Then run `./gradlew testDebugUnitTest --tests '*LiveServerTest*' -i`. It makes r
 
 ## Server requirements
 
+- **Self-signed certificates:** tick "Allow self-signed certificate" when connecting. The app remembers that one certificate and refuses any other; if you renew it, confirm the new one on the Nextcloud screen.
+- **Two-factor sign-in:** use the browser sign-in (any second factor your Nextcloud offers), or an app password.
 - Nextcloud 34 or newer, with **Memories 10 or newer**.
 - Optional apps:
   - Photos: albums
