@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Themed-icon version of the glyph: one colour, hills and sun cut out of the front card. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Shrunk about the centre so the glyph sits well inside the launcher's mask. -->
+    <group android:scaleX="0.78" android:scaleY="0.78" android:pivotX="54" android:pivotY="54" android:translateX="0.4" android:translateY="1.2">
+        <group android:rotation="-12" android:pivotX="52" android:pivotY="50">
+            <path
+                android:fillColor="#FFFFFFFF"
+                android:fillAlpha="0.5"
+                android:pathData="M36,31h30a8,8 0,0 1,8 8v22a8,8 0,0 1,-8 8H36a8,8 0,0 1,-8 -8V39a8,8 0,0 1,8 -8z" />
+        </group>
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:fillType="evenOdd"
+            android:pathData="M42,40h30a8,8 0,0 1,8 8v22a8,8 0,0 1,-8 8H42a8,8 0,0 1,-8 -8V48a8,8 0,0 1,8 -8z
+                M38.5,71.5L49,59Q51,57 53,59L61,67L65.5,62.5Q67.5,60.5 69.5,62.5L75.5,68.5V71.5Q75.5,73.5 73.5,73.5H40.5Q38.5,73.5 38.5,71.5Z
+                M69,50m-4.6,0a4.6,4.6 0,1 0,9.2 0a4.6,4.6 0,1 0,-9.2 0" />
+    </group>
+</vector>
