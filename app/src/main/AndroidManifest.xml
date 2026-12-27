@@ -24,6 +24,21 @@
     <!-- Lets the app show Android's "always run in background?" prompt (backup, search indexing). -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
+    <!-- Android 11+ hides other apps unless declared: the editors for the Edit button. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.EDIT" />
+            <data android:mimeType="image/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.EDIT" />
+            <data android:mimeType="video/*" />
+        </intent>
+        <package android:name="com.sec.android.mimage.photoretouching" />
+        <package android:name="com.sec.android.app.vepreload" />
+        <package android:name="com.samsung.app.newtrim" />
+    </queries>
+
     <application
         android:name=".GalleryApp"
         android:allowBackup="false"

@@ -86,6 +86,8 @@ data class UploadRecord(
         const val UPLOADING = "uploading"
         const val DONE = "done"
         const val FAILED = "failed"
+        /** [error] of a failed record whose file is not on the phone any more. */
+        const val GONE = "File no longer on phone"
     }
 }
 

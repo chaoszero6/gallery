@@ -104,12 +104,15 @@ class DavClient(private val http: OkHttpClient, private val account: () -> Accou
     // Chunked upload v2: MKCOL session, PUT numbered chunks, MOVE .file into place.
     fun uploadSessionUrl(session: String) = acc().davRoot + "/uploads/" + Account.enc(acc().uid) + "/" + session
 
-    suspend fun chunkStart(session: String, destPath: String) {
-        try {
+    /** Opens the upload folder. True if it was created now, false if it was still there from before. */
+    suspend fun chunkStart(session: String, destPath: String): Boolean {
+        return try {
             http.text(Request.Builder().url(uploadSessionUrl(session)).method("MKCOL", null)
                 .header("Destination", fileUrl(destPath)).build())
+            true
         } catch (e: HttpException) {
             if (e.code != 405) throw e
+            false
         }
     }
 

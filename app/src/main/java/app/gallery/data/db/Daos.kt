@@ -162,7 +162,14 @@ interface UploadDao {
     @Upsert
     suspend fun upsertAll(r: List<UploadRecord>)
 
-    @Query("UPDATE upload_record SET status = 'queued', attempts = 0, error = NULL WHERE status = 'failed'")
+    /** Failed uploads whose file has left the phone: trying again cannot help, they can only be cleared. */
+    @Query("SELECT localId FROM upload_record WHERE status = 'failed' AND (error = '" + UploadRecord.GONE + "' OR localId NOT IN (SELECT id FROM local_media))")
+    fun observeGone(): Flow<List<Long>>
+
+    @Query("DELETE FROM upload_record WHERE status = 'failed' AND (error = '" + UploadRecord.GONE + "' OR localId NOT IN (SELECT id FROM local_media))")
+    suspend fun clearGone(): Int
+
+    @Query("UPDATE upload_record SET status = 'queued', attempts = 0, error = NULL WHERE status = 'failed' AND NOT (error = '" + UploadRecord.GONE + "' OR localId NOT IN (SELECT id FROM local_media))")
     suspend fun retryFailed()
 
     @Query("DELETE FROM upload_record")

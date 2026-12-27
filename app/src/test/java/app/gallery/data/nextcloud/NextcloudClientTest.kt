@@ -182,7 +182,7 @@ class NextcloudClientTest {
 
     @Test fun `chunked upload resumes from the stored chunk`() = runTest {
         repeat(2) { server.enqueue(ok("", 201)) }           // MKCOL folders
-        server.enqueue(ok("", 201))                         // MKCOL session
+        server.enqueue(ok("", 405))                         // MKCOL session: still there
         server.enqueue(ok("", 201))                         // PUT chunk 2
         server.enqueue(ok("", 201))                         // PUT chunk 3
         server.enqueue(ok("", 201, mapOf("OC-FileId" to "456"))) // MOVE .file
@@ -201,6 +201,16 @@ class NextcloudClientTest {
         assertThat(reqs[5].url.encodedPath).endsWith("/gallery-s1/.file")
         assertThat(reqs[5].headers["Destination"]).endsWith("/remote.php/dav/files/alice/Photos/Camera/v.mp4")
         assertThat(dao.last?.chunkSession).isNull()
+    }
+
+    @Test fun `chunked upload starts over when the server dropped the old session`() = runTest {
+        repeat(6) { server.enqueue(ok("", 201)) }           // folders, session (created again), 3 chunks
+        server.enqueue(ok("", 201, mapOf("OC-FileId" to "456")))
+        val engine = UploadEngine(DavClient(http) { account }, FakeUploads(), chunkThreshold = 100, chunkSize = 400)
+        val rec = UploadRecord(1, UploadRecord.UPLOADING, "/Photos/Camera/v.mp4", size = 1000, chunkSession = "gallery-s1", nextChunk = 3)
+        assertThat(engine.upload(rec, ByteSource { ByteArrayInputStream(ByteArray(1000)) }, "video/mp4", 5)).isEqualTo(456)
+        val paths = (1..7).map { server.takeRequest() }.filter { it.method == "PUT" }.map { it.url.encodedPath.substringAfterLast('/') }
+        assertThat(paths).containsExactly("1", "2", "3").inOrder()
     }
 
     @Test fun `quota errors surface as 507`() = runTest {
@@ -226,6 +236,8 @@ class NextcloudClientTest {
         override suspend fun upsert(r: UploadRecord) { last = r }
         override suspend fun upsertAll(r: List<UploadRecord>) { last = r.lastOrNull() }
         override suspend fun retryFailed() {}
+        override fun observeGone(): Flow<List<Long>> = flowOf(emptyList())
+        override suspend fun clearGone() = 0
         override suspend fun clear() {}
     }
 }

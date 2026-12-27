@@ -62,6 +62,7 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+        unitTests.isIncludeAndroidResources = true // Robolectric (grid gesture tests)
         unitTests.all { test ->
             // Live API test reads these; it is skipped when they are absent.
             listOf("nc.url", "nc.user", "nc.appPassword").forEach { k ->
@@ -162,6 +163,10 @@ dependencies {
     implementation(libs.mlkit.text)
 
     testImplementation(libs.junit)
+    testImplementation(libs.robolectric)
+    testImplementation(platform(libs.compose.bom))
+    testImplementation(libs.compose.ui.test.junit4)
+    debugImplementation(libs.compose.ui.test.manifest)
     testImplementation(libs.truth)
     testImplementation(libs.coroutines.test)
     testImplementation(libs.okhttp.mockwebserver)

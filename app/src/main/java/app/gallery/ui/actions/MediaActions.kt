@@ -327,9 +327,7 @@ class MediaActions internal constructor(
 
     fun edit(item: MediaItem) = scope.launch {
         val uri = item.localUri ?: run { toast("Download this photo to edit it"); return@launch }
-        runCatching {
-            context.startActivity(Intent.createChooser(Intent(Intent.ACTION_EDIT).setDataAndType(uri, item.mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION), null))
-        }.onFailure { toast("No editor app found") }
+        Editors.open(context, uri, item.mime, item.isVideo)?.let { toast(it) }
     }
 
     fun tag(items: List<MediaItem>) {

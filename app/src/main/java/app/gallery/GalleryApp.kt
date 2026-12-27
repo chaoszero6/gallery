@@ -9,7 +9,6 @@ import androidx.work.WorkManager
 import app.gallery.backup.TimelineSyncWorker
 import coil3.SingletonImageLoader
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.util.concurrent.TimeUnit
@@ -25,7 +24,7 @@ class GalleryApp : Application(), SingletonImageLoader.Factory {
         c.media.start()
         c.nextcloud.start()
         c.scope.launch {
-            c.backup.applySchedule()
+            c.backup.applySchedule(appStart = true)
             if (c.accounts.account.value != null) schedulePeriodicSync()
         }
         // Refresh from Nextcloud whenever the app comes to the foreground (in the background, so the
@@ -35,7 +34,8 @@ class GalleryApp : Application(), SingletonImageLoader.Factory {
         })
         // After every phone rescan, queue new items for auto-upload.
         c.scope.launch {
-            c.media.snapshot.map { s -> s.items.count { it.isLocal } }.distinctUntilChanged().drop(1).collect {
+            // Count and newest id: one photo deleted and another taken leaves the count the same.
+            c.media.snapshot.map { s -> s.items.count { it.isLocal } to s.items.maxOfOrNull { it.localId ?: 0 } }.distinctUntilChanged().collect {
                 runCatching { c.backup.queueNewItems() }
             }
         }

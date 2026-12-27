@@ -16,6 +16,8 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.ForegroundInfo
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkerParameters
 import app.gallery.GalleryApp
 import app.gallery.MainActivity
@@ -26,6 +28,8 @@ import app.gallery.data.nextcloud.NcJson
 import app.gallery.data.repo.OpPayload
 import java.io.FileNotFoundException
 import java.io.IOException
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 
 private const val CHANNEL = "backup"
 
@@ -85,53 +89,79 @@ class UploadWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx
             attempted += rec0.localId
             val local = c.db.local().byId(rec0.localId)
             if (local == null) { // deleted from the phone meanwhile
-                dao.upsert(rec0.copy(status = UploadRecord.FAILED, error = "File no longer on phone"))
+                dao.upsert(rec0.copy(status = UploadRecord.FAILED, error = UploadRecord.GONE, attempts = rec0.attempts + 1))
                 continue
             }
-            var rec = rec0.copy(status = UploadRecord.UPLOADING, attempts = rec0.attempts + 1, size = local.size, updatedAt = System.currentTimeMillis())
+            var rec = rec0.copy(status = UploadRecord.UPLOADING, updatedAt = System.currentTimeMillis())
             dao.upsert(rec)
             c.backup.setProgress(BackupRepository.Progress(true, local.name, done, total, bytesDone, totalBytes))
             runCatching { setForeground(info("${done + 1} of ${total}: ${local.name}", done, total)) }
             try {
-                val id = c.uploadEngine.upload(rec, applicationContext.contentResolver.byteSource(android.net.Uri.parse(local.uri)), local.mime, local.modifiedSec) { sent, _ ->
+                // The size noted when the item was queued can be old: the camera may still have been writing the file.
+                val uri = android.net.Uri.parse(local.uri)
+                val size = fileSize(uri) ?: local.size
+                rec = if (size == rec0.size) rec else rec.copy(size = size, chunkSession = null, nextChunk = 1)
+                dao.upsert(rec)
+                val id = c.uploadEngine.upload(rec, applicationContext.contentResolver.byteSource(uri), local.mime, local.modifiedSec) { sent, _ ->
                     c.backup.setProgress(BackupRepository.Progress(true, local.name, done, total, bytesDone + sent, totalBytes))
                 }
-                rec = rec.copy(status = UploadRecord.DONE, remoteFileId = id, error = null, updatedAt = System.currentTimeMillis())
+                if ((fileSize(uri) ?: size) != size) throw IOException("The file changed while it was uploading")
+                rec = rec.copy(status = UploadRecord.DONE, remoteFileId = id, error = null, chunkSession = null, nextChunk = 1, updatedAt = System.currentTimeMillis())
                 dao.upsert(rec)
-                id?.let { c.api.reindex(it) }
                 done++
-                bytesDone += local.size
+                bytesDone += size
+                id?.let { runCatching { c.api.reindex(it) } } // only speeds up showing it in Memories
+            } catch (e: CancellationException) {
+                throw e // stopped by Android: the record keeps its place and the next run goes on from there
             } catch (e: HttpException) {
                 Log.w(TAG, "upload ${local.name} failed", e)
+                val now = dao.byId(rec.localId) ?: rec
                 if (e.code == 507) {
-                    dao.upsert(rec.copy(status = UploadRecord.QUEUED, error = "Nextcloud storage is full"))
+                    dao.upsert(now.copy(status = UploadRecord.QUEUED, error = "Nextcloud storage is full"))
                     c.backup.setProgress(BackupRepository.Progress(false, null, done, total, bytesDone, totalBytes, "Nextcloud storage is full"))
                     notifyError("Backup stopped: your Nextcloud storage is full.")
                     return Result.failure()
                 }
-                val fatal = e.code in 400..499 && e.code != 408 && e.code != 423 && e.code != 429
-                dao.upsert(rec.copy(status = if (fatal || rec.attempts >= 5) UploadRecord.FAILED else UploadRecord.QUEUED, error = e.message))
-                if (!fatal) retry = true
+                val refused = e.code in 400..499 && e.code != 408 && e.code != 423 && e.code != 429
+                val next = UploadRetry.afterError(rec, now, e.message, refused)
+                dao.upsert(next)
+                if (next.status == UploadRecord.QUEUED) retry = true
             } catch (e: FileNotFoundException) {
-                dao.upsert(rec.copy(status = UploadRecord.FAILED, error = "File no longer on phone"))
+                dao.upsert(rec.copy(status = UploadRecord.FAILED, error = UploadRecord.GONE, attempts = rec.attempts + 1))
             } catch (e: IOException) {
                 Log.w(TAG, "upload ${local.name} interrupted", e)
-                dao.upsert(rec.copy(status = if (rec.attempts >= 5) UploadRecord.FAILED else UploadRecord.QUEUED, error = e.message))
+                dao.upsert(UploadRetry.afterError(rec, dao.byId(rec.localId) ?: rec, e.message, refused = false))
                 retry = true
                 break // network trouble: let WorkManager back off
+            } catch (e: Exception) { // e.g. no permission for this file: must not stop the ones behind it
+                Log.w(TAG, "upload ${local.name} failed", e)
+                dao.upsert(rec.copy(status = UploadRecord.FAILED, error = e.message ?: e.javaClass.simpleName))
             }
         }
             if (isStopped || retry) break
             queue = dao.pending().filter { it.localId !in attempted }
+            if (queue.isEmpty()) {
+                // Linking takes a while on a big library. Items queued meanwhile do not start a new job
+                // (this one still counts as running), so look once more before finishing.
+                c.settings.setLastAutoUpload(System.currentTimeMillis())
+                c.media.relink()
+                queue = dao.pending().filter { it.localId !in attempted }
+            }
             if (queue.isEmpty()) break
             total += queue.size
             totalBytes += queue.sumOf { it.size }
         }
-        c.settings.setLastAutoUpload(System.currentTimeMillis())
         c.backup.setProgress(BackupRepository.Progress(false, null, done, total, bytesDone, totalBytes))
-        c.media.relink()
+        if (retry) {
+            c.settings.setLastAutoUpload(System.currentTimeMillis())
+            c.media.relink()
+        }
         return if (retry) Result.retry() else Result.success()
     }
+
+    /** The file's size right now, or null if the provider does not say. */
+    private fun fileSize(uri: android.net.Uri): Long? =
+        applicationContext.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length }?.takeIf { it >= 0 }
 
     private fun notifyError(text: String) {
         ensureChannel(applicationContext)
@@ -161,6 +191,31 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
     companion object { const val NAME = "daily_sync" }
 }
 
+/** What happens to an upload after an error. Pure logic, unit tested. */
+object UploadRetry {
+    const val MAX_ATTEMPTS = 20
+
+    /**
+     * [started] is the record as this attempt began, [now] as it is stored: the engine saves the chunks
+     * already sent there, and they must survive so that a large video goes on instead of starting over.
+     * [refused] means the server said no (4xx), which trying again cannot change, unless it was about
+     * an unfinished chunked upload that expired on the server: that one starts afresh.
+     */
+    fun afterError(started: UploadRecord, now: UploadRecord, message: String?, refused: Boolean): UploadRecord {
+        val progressed = now.nextChunk > (if (now.chunkSession == started.chunkSession) started.nextChunk else 1)
+        val attempts = if (progressed && !refused) 1 else started.attempts + 1
+        val staleSession = refused && now.chunkSession != null
+        val giveUp = (refused && !staleSession) || attempts >= MAX_ATTEMPTS
+        return now.copy(
+            status = if (giveUp) UploadRecord.FAILED else UploadRecord.QUEUED,
+            error = message,
+            attempts = attempts,
+            chunkSession = if (staleSession) null else now.chunkSession,
+            nextChunk = if (staleSession) 1 else now.nextChunk,
+        )
+    }
+}
+
 /**
  * Fires when MediaStore gets new photos (even if the app is closed), queues them for
  * auto-upload, then re-arms itself (content-URI triggers are one-shot).
@@ -168,26 +223,50 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
 class NewMediaTriggerWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
     override suspend fun doWork(): Result {
         val c = (applicationContext as GalleryApp).container
-        runCatching {
-            c.media.refreshLocal()
-            c.backup.queueNewItems()
-        }.onFailure { Log.w("NewMediaTrigger", "failed", it) }
-        if (c.settings.backupNow().autoUpload) schedule(applicationContext)
+        var tries = 0
+        do { // again if more photos arrived during the scan: the trigger is not armed at that time
+            val before = generation()
+            runCatching { c.backup.catchUp() }.onFailure {
+                if (it is CancellationException) throw it
+                Log.w("NewMediaTrigger", "failed", it)
+            }
+        } while (before != generation() && ++tries < 5)
+        // Appended, not replaced: replacing would cancel this run.
+        if (c.settings.backupNow().autoUpload) schedule(applicationContext, ExistingWorkPolicy.APPEND_OR_REPLACE)
         return Result.success()
     }
+
+    private fun generation(): Long =
+        if (Build.VERSION.SDK_INT >= 30) runCatching { MediaStore.getGeneration(applicationContext, MediaStore.VOLUME_EXTERNAL_PRIMARY) }.getOrDefault(0) else 0
 
     companion object {
         const val NAME = "new_media_trigger"
 
-        fun schedule(context: Context) {
-            if (Build.VERSION.SDK_INT < 24) return
+        fun schedule(context: Context, policy: ExistingWorkPolicy) {
             val c = Constraints.Builder()
                 .addContentUriTrigger(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true)
                 .addContentUriTrigger(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true)
                 .setTriggerContentUpdateDelay(java.time.Duration.ofSeconds(5))
                 .build()
             val req = OneTimeWorkRequestBuilder<NewMediaTriggerWorker>().setConstraints(c).build()
-            WorkManager.getInstance(context).enqueueUniqueWork(NAME, ExistingWorkPolicy.REPLACE, req)
+            WorkManager.getInstance(context).enqueueUniqueWork(NAME, policy, req)
+        }
+    }
+}
+
+/** Safety net for auto-upload: once an hour, queues anything the trigger missed and restarts waiting uploads. */
+class CatchUpWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
+    override suspend fun doWork(): Result {
+        (applicationContext as GalleryApp).container.backup.catchUp()
+        return Result.success()
+    }
+
+    companion object {
+        const val NAME = "auto_upload_catch_up"
+
+        fun schedule(context: Context) {
+            val req = PeriodicWorkRequestBuilder<CatchUpWorker>(1, TimeUnit.HOURS).build()
+            WorkManager.getInstance(context).enqueueUniquePeriodicWork(NAME, ExistingPeriodicWorkPolicy.KEEP, req)
         }
     }
 }

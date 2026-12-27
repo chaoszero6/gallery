@@ -11,7 +11,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
-import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
@@ -40,7 +39,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -50,27 +48,21 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.round
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.unit.toIntRect
 import app.gallery.data.model.DayIds
 import app.gallery.data.model.MediaItem
 import app.gallery.ui.ViewerFocus
 import kotlinx.coroutines.flow.first
 import androidx.compose.runtime.snapshotFlow
 import app.gallery.ui.theme.G
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
@@ -195,6 +187,7 @@ fun MediaGrid(
     val scope = rememberCoroutineScope()
     val currentEntries by rememberUpdatedState(entries)
     val currentLevel by rememberUpdatedState(level)
+    val currentHeaders by rememberUpdatedState(headerCount)
     val compact = lv.columns >= 7
 
     // Keep the same photo at the top when the column count changes.
@@ -224,21 +217,8 @@ fun MediaGrid(
         }
     }
 
-    var autoScroll by remember { mutableFloatStateOf(0f) }
-    LaunchedEffect(autoScroll) {
-        if (autoScroll != 0f) while (isActive) { state.scrollBy(autoScroll); delay(10) }
-    }
-
     BoxWithConstraints(modifier) {
         val cellDp = maxWidth / lv.columns
-        val density = LocalDensity.current
-        val edge = with(density) { 80.dp.toPx() }
-        val viewportH = with(density) { maxHeight.toPx() }
-
-        fun indexAt(pos: Offset): Int? = state.layoutInfo.visibleItemsInfo.firstOrNull { info ->
-            info.size.toIntRect().contains(pos.round() - info.offset)
-        }?.index?.minus(headerCount)
-
         LazyVerticalGrid(
             columns = GridCells.Fixed(lv.columns),
             state = state,
@@ -261,7 +241,7 @@ fun MediaGrid(
                                 if (!changed && (zoom > 1.25f || zoom < 0.8f)) {
                                     val next = (currentLevel + if (zoom > 1f) -1 else 1).coerceIn(GridLevels.indices)
                                     if (next != currentLevel) {
-                                        val first = state.firstVisibleItemIndex - headerCount
+                                        val first = state.firstVisibleItemIndex - currentHeaders
                                         anchorKey = currentEntries.getOrNull(first.coerceAtLeast(0))
                                             ?.let { e -> if (e is GridEntry.Header) currentEntries.getOrNull(first + 1)?.key ?: e.key else e.key }
                                         onLevelChange(next)
@@ -273,36 +253,7 @@ fun MediaGrid(
                         } while (ev.changes.any { it.pressed })
                     }
                 }
-                .pointerInput(Unit) {
-                    // Long-press to start selecting, then drag across photos to select a range.
-                    var anchor = -1
-                    var base: Set<String> = emptySet()
-                    detectDragGesturesAfterLongPress(
-                        onDragStart = { pos ->
-                            val i = indexAt(pos) ?: return@detectDragGesturesAfterLongPress
-                            val e = currentEntries.getOrNull(i) as? GridEntry.Cell ?: return@detectDragGesturesAfterLongPress
-                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            if (!selection.active) selection.start(e.key) else selection.toggle(e.key)
-                            base = selection.keys
-                            anchor = i
-                        },
-                        onDrag = { change, _ ->
-                            if (anchor < 0) return@detectDragGesturesAfterLongPress
-                            val y = change.position.y
-                            autoScroll = when {
-                                y < edge -> -12f
-                                y > viewportH - edge -> 12f
-                                else -> 0f
-                            }
-                            val i = indexAt(change.position) ?: return@detectDragGesturesAfterLongPress
-                            val range = if (i >= anchor) anchor..i else i..anchor
-                            val add = range.mapNotNull { (currentEntries.getOrNull(it) as? GridEntry.Cell)?.key }
-                            selection.set(base + add)
-                        },
-                        onDragEnd = { anchor = -1; autoScroll = 0f },
-                        onDragCancel = { anchor = -1; autoScroll = 0f },
-                    )
-                },
+                .dragSelect(state, selection, entries, headerCount),
         ) {
             if (largeTitle != null) item(key = "one-hand", span = { GridItemSpan(maxLineSpan) }, contentType = "one-hand") { largeTitle() }
             header?.invoke(this)
@@ -337,7 +288,7 @@ fun MediaGrid(
         val scrolling by remember { derivedStateOf { state.isScrollInProgress } }
         val bubble by remember {
             derivedStateOf {
-                val i = (state.firstVisibleItemIndex - headerCount).coerceAtLeast(0)
+                val i = (state.firstVisibleItemIndex - currentHeaders).coerceAtLeast(0)
                 var label: String? = null
                 for (j in minOf(i, currentEntries.size - 1) downTo 0) {
                     val e = currentEntries[j]

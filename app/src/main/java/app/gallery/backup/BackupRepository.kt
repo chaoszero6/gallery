@@ -64,6 +64,9 @@ class BackupRepository(
 
     val records = db.uploads().observeAll()
 
+    /** Ids of failed uploads whose file is no longer on the phone. */
+    val gone = db.uploads().observeGone()
+
     internal fun setProgress(p: Progress) { _progress.value = p }
 
     suspend fun buckets(): List<BucketRow> = db.local().buckets()
@@ -150,7 +153,15 @@ class BackupRepository(
         val fresh = candidates(s).filter { it.modifiedSec * 1000 >= s.autoUploadSinceMs || it.takenAtMs >= s.autoUploadSinceMs }
             .filter { it.id !in known }
             .filter { db.remote().byLocal(it.id) == null } // already on the server by another route
-        if (fresh.isEmpty()) return 0
+        // Marked as gone, but the file is back (restored from the recycle bin, or rescanned by Android).
+        val back = candidates(s).mapNotNull { known[it.id] }
+            .filter { it.status == UploadRecord.FAILED && it.error == UploadRecord.GONE && it.attempts < 5 }
+        db.uploads().upsertAll(back.map { it.copy(status = UploadRecord.QUEUED, error = null) })
+        if (fresh.isEmpty()) {
+            // Items can still be waiting from before without a job (does nothing if there is one).
+            if (db.uploads().pending().isNotEmpty()) startUploads()
+            return back.size
+        }
         val taken = HashSet<String>()
         val cfg = cfg(s)
         db.uploads().upsertAll(fresh.map { l ->
@@ -160,8 +171,17 @@ class BackupRepository(
             UploadRecord(l.id, UploadRecord.QUEUED, path, null, l.size)
         })
         startUploads()
-        return fresh.size
+        return fresh.size + back.size
     }
+
+    /** Reads the phone's photos again and queues what auto-upload has not seen yet. */
+    suspend fun catchUp(): Int {
+        media.refreshLocal()
+        return queueNewItems()
+    }
+
+    /** Forgets failed uploads whose file is no longer on the phone. Nothing is deleted on the server. */
+    suspend fun clearGone(): Int = db.uploads().clearGone()
 
     suspend fun retryFailed() {
         db.uploads().retryFailed()
@@ -202,12 +222,24 @@ class BackupRepository(
         WorkManager.getInstance(context).cancelUniqueWork(UploadWorker.NAME)
     }
 
-    /** Applies the schedule settings: the new-media trigger and the optional daily sync. */
-    suspend fun applySchedule() {
+    /**
+     * Applies the schedule settings: the new-media trigger, its hourly safety net and the optional
+     * daily sync. [appStart] leaves a trigger that is already armed or running alone. Android starts the
+     * app's process just to run that trigger, so replacing it here cancelled it before it had queued the
+     * new photo, and the photo then waited until the app was next opened.
+     */
+    suspend fun applySchedule(appStart: Boolean = false) {
         val s = settings.backupNow()
         val wm = WorkManager.getInstance(context)
-        if (s.autoUpload && accounts.account.value != null) NewMediaTriggerWorker.schedule(context)
-        else wm.cancelUniqueWork(NewMediaTriggerWorker.NAME)
+        if (s.autoUpload && accounts.account.value != null) {
+            NewMediaTriggerWorker.schedule(context, if (appStart) ExistingWorkPolicy.KEEP else ExistingWorkPolicy.REPLACE)
+            CatchUpWorker.schedule(context)
+        } else {
+            wm.cancelUniqueWork(NewMediaTriggerWorker.NAME)
+            wm.cancelUniqueWork(CatchUpWorker.NAME)
+        }
+        // A waiting upload job keeps the Wi-Fi and charging rules it was made with; give it the new ones.
+        if (!appStart && accounts.account.value != null && db.uploads().pending().isNotEmpty()) startUploads(userRequested = true)
         if (s.dailySync && accounts.account.value != null) {
             val req = PeriodicWorkRequestBuilder<SyncWorker>(1, TimeUnit.DAYS)
                 .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.UNMETERED).setRequiresBatteryNotLow(true).build())

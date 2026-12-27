@@ -70,7 +70,9 @@ import app.gallery.ui.components.OneUiTopBar
 import app.gallery.ui.components.oneHandCollapsed
 import app.gallery.ui.components.rememberOneHandScroll
 import app.gallery.ui.components.OneUiSwitch
+import app.gallery.ui.components.BackgroundAccess
 import app.gallery.ui.components.CoverImage
+import app.gallery.ui.components.rememberBackgroundAllowed
 import app.gallery.ui.components.RoundedSection
 import app.gallery.ui.components.SectionLabel
 import app.gallery.ui.components.TextPill
@@ -212,6 +214,8 @@ private fun Connected(nav: NavController) {
     val progress by c.backup.progress.collectAsState()
     val sync by c.backup.sync.collectAsState()
     val records by c.backup.records.collectAsState(emptyList())
+    val goneIds by c.backup.gone.collectAsState(emptyList())
+    val backgroundAllowed = rememberBackgroundAllowed()
     val job by c.backup.uploadJob.collectAsState(null)
     val syncing by c.media.syncing.collectAsState()
     val lastErr by c.media.lastError.collectAsState()
@@ -289,7 +293,9 @@ private fun Connected(nav: NavController) {
 
     // Live upload status.
     val queued = records.count { it.status == UploadRecord.QUEUED || it.status == UploadRecord.UPLOADING }
-    val failed = records.count { it.status == UploadRecord.FAILED }
+    val goneSet = goneIds.toHashSet()
+    val failedRecords = records.filter { it.status == UploadRecord.FAILED && it.localId !in goneSet }
+    val failed = failedRecords.size
     val done = records.count { it.status == UploadRecord.DONE }
     SectionLabel("Status")
     RoundedSection {
@@ -310,7 +316,13 @@ private fun Connected(nav: NavController) {
             Text("$done backed up by this app", fontSize = 11.sp, color = G.colors.textSecondary)
         }
         if (queued > 0 && !progress.running) { RowDivider(); SettingRow("Upload now", "Start uploading the waiting items") { scope.launch { c.backup.startUploads(userRequested = true) } } }
-        if (failed > 0) { RowDivider(); SettingRow("Retry $failed failed", records.firstOrNull { it.status == UploadRecord.FAILED }?.error) { scope.launch { c.backup.retryFailed() } } }
+        if (failed > 0) { RowDivider(); SettingRow("Retry $failed failed", failedRecords.firstOrNull()?.error) { scope.launch { c.backup.retryFailed() } } }
+        if (goneIds.isNotEmpty()) {
+            RowDivider()
+            SettingRow("Clear ${goneIds.size} no longer on this phone", "These files were deleted or replaced before they could upload. Clearing only removes them from this list.") {
+                scope.launch { c.backup.clearGone() }
+            }
+        }
     }
 
     // Sync: compare the phone with the server and upload what's missing.
@@ -399,6 +411,10 @@ private fun Connected(nav: NavController) {
     RoundedSection {
         SettingRow("Auto-upload new pictures and videos", if (s.autoUpload) "On: new items in your backup folders are uploaded" else "Off", checked = s.autoUpload) {
             update { c.settings.setAutoUpload(!s.autoUpload); if (!s.autoUpload) c.backup.queueNewItems() }
+        }
+        if (s.autoUpload && !backgroundAllowed) {
+            RowDivider()
+            SettingRow("Allow running in the background", "Battery optimisation is on for Gallery, so uploads can be late or stop when the app is closed. Tap to allow.") { BackgroundAccess.request(context) }
         }
         RowDivider()
         val chosen = counts.filter { it.bucketId in s.buckets }

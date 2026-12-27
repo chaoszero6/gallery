@@ -64,7 +64,11 @@ class UploadEngine(
             rec = rec.copy(chunkSession = it, nextChunk = 1)
             uploads.upsert(rec)
         }
-        dav.chunkStart(session, rec.remotePath)
+        // Nextcloud deletes unfinished uploads after a day; the chunks sent before are gone then.
+        if (dav.chunkStart(session, rec.remotePath) && rec.nextChunk > 1) {
+            rec = rec.copy(nextChunk = 1)
+            uploads.upsert(rec)
+        }
         val chunks = ((total + chunkSize - 1) / chunkSize).toInt().coerceAtLeast(1)
         for (i in rec.nextChunk..chunks) {
             val offset = (i - 1) * chunkSize
